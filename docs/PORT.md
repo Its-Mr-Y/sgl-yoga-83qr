@@ -20,7 +20,7 @@ Windows on this 83QR contains all four names in the Qualcomm Driver Store packag
 
 ## Current hardware status
 
-The [v1.2 rescue trial](HARDWARE-TRIAL.md) reached an interactive console on this machine. The [v1.3 installer](INSTALLER.md) now includes an Xfce desktop, PCIe5 and NVMe, with a successful isolated installation and graphical login check. First confirm read-only SSD identification and safe cancellation on the physical machine. Preserve Windows and the current builder until independent recovery, backups and a separate decision on erasure. The installed desktop and internal UEFI boot are still untested on hardware.
+The [v1.2 rescue trial](HARDWARE-TRIAL.md) reached an interactive console on this machine. The [v1.3 installer](INSTALLER.md) now includes an Xfce desktop, PCIe5 and NVMe, with a successful isolated installation and graphical login check. The v1.3.1 menu showed the onboard NVMe and its four partitions read-only on the physical Yoga. Check keyboard response, cancellation and a RAM-only desktop session before considering an installation. Preserve Windows and the current builder until independent recovery, backups and a separate decision on erasure. The installed desktop and internal UEFI boot are still untested on hardware.
 
 ## Original roadmap and longer-term goals
 

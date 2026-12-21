@@ -6,7 +6,7 @@
 
 The first [v1.3 physical trial](HARDWARE-TRIAL.md) lost video before a menu was visible. **Do not authorize an installation on this trial.** The [v1.3.1 build record](results/v131-build.json) covers a controlled change to both the USB and installed copies of `YOGA.DTB`. PCIe4 for Wi-Fi and PCIe6 for cellular data, along with their PHYs, are disabled. PCIe5 at `1b40000`, its PHY at `1b50000`, the PCIe SMMU, the display and its power settings are preserved. The term SSD-only refers to PCIe enumeration. The installer still has the ability to erase Windows after its confirmation prompts.
 
-The EFI loader, kernel, installer program, manual confirmation mode, desktop filesystem and installed initramfs match v1.3. The builder checks every device-tree property, compares all archive entries, reads back the raw image and checks that both file views of the ISO agree. No new virtual installation, firmware emulation or physical boot is claimed. The tests on the earlier image do not validate physical storage or display operation.
+The EFI loader, kernel, installer program, manual confirmation mode, desktop filesystem and installed initramfs match v1.3. The builder checks every device-tree property, compares all archive entries, reads back the raw image and checks that both file views of the ISO agree. No new virtual installation or firmware emulation was run for this revision. In the [subsequent hardware trial](HARDWARE-TRIAL.md), the Yoga displayed the menu, passed all five checksums and listed its NVMe disk and four partitions read-only. The physical desktop, installation and internal boot still need validation.
 
 | File | SHA-256 |
 | --- | --- |
