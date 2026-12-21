@@ -9,7 +9,15 @@ export SGL_WORK_DIR="$HOME/sgl-83qr-build"
 export KAS_WORK_DIR="$SGL_WORK_DIR" KAS_BUILD_DIR="$SGL_WORK_DIR/build"
 export SGL_JOBS=4 SGL_BB_TASKS=2
 stage=${1:-all}
-case "$stage" in all|media|rescue|system) ;; *) echo "Use all, media, rescue or system"; exit 2;; esac
+extra=()
+case "$stage" in
+    all|media|rescue|system) [[ $# -le 1 ]] || exit 2 ;;
+    review)
+        [[ $# -eq 2 && ${2:-} =~ ^preview-[a-z0-9_]{8}$ ]] ||
+            { echo "Use review preview-xxxxxxxx"; exit 2; }
+        extra=("$2") ;;
+    *) echo "Use all, media, rescue, system or review"; exit 2 ;;
+esac
 [[ $EUID != 0 && $(uname -m) == aarch64 && -d $SGL_WORK_DIR/out/v12 &&
    $(findmnt -n -o FSTYPE -T "$SGL_WORK_DIR") == ext4 ]] ||
     { echo "Use the original ARM64 Linux user with a completed v1.2 build."; exit 1; }
@@ -49,8 +57,8 @@ git add .
 git -c user.name='Local SGL build' -c user.email=build@localhost commit -qm "SGL $revision"
 echo "Source revision $revision"
 python3 -B -m unittest discover -s tests -v
-if [[ $stage != media ]]; then
+if [[ $stage != media && $stage != review ]]; then
     bash scripts/sgl fetch
     bash scripts/sgl check
 fi
-python3 -B -u scripts/test-next.py "$stage" "$dest"
+python3 -B -u scripts/test-next.py "$stage" "$dest" "${extra[@]}"

@@ -2,6 +2,7 @@
 """Build and boot isolated SGL payloads with a VM-only kernel. Never use host disks."""
 import argparse
 from datetime import datetime, timezone
+import gzip
 import json
 import lzma
 import os
@@ -10,6 +11,7 @@ import platform
 import re
 import runpy
 import shutil
+import stat
 import subprocess as sp
 import sys
 import tempfile
@@ -20,7 +22,7 @@ TOOLS = ROOT / "scripts"
 v1 = runpy.run_path(str(TOOLS / "build-v1"))
 WORK, OUT, SRC = (v1[k] for k in ("WORK", "OUT", "SRC"))
 sha, check, run = (v1[k] for k in ("sha", "require", "run"))
-BUILTINS = ("VIRTIO", "VIRTIO_MMIO", "VIRTIO_BLK", "EXT4_FS", "DEVTMPFS_MOUNT",
+BUILTINS = ("VIRTIO", "VIRTIO_MMIO", "VIRTIO_BLK", "BLK_DEV_RAM", "EXT4_FS", "DEVTMPFS_MOUNT",
             "CGROUPS", "FHANDLE", "INOTIFY_USER", "SIGNALFD", "TIMERFD", "EPOLL",
             "EVENTFD", "NET", "UNIX", "TMPFS", "TMPFS_XATTR", "EFI_PARTITION")
 DISK_CMD = ("console=ttyAMA0 panic=-1 acpi=off efi=noruntime,debug root=/dev/vda2 "
@@ -31,6 +33,8 @@ NAMES = {"rescue": "rescue.cpio.gz", "system": "base.ext4"}
 TESTS = {"rescue": b"SGL-83QR: RESCUE-USERSPACE-PASS",
          "system": b"SGL-83QR: SYSTEM-ROOT-PASS"}
 PY = [sys.executable, "-B"]
+BRD = {"BLK_DEV_RAM_COUNT": "1", "BLK_DEV_RAM_SIZE": "524288"}
+RAM_STEPS = (b"RAM-PID1", b"PAYLOAD-PASS", b"RAM-READBACK-PASS", b"RAM-ROOT-RO")
 
 
 def check_virtual(text, disk_boot=False):
@@ -41,6 +45,8 @@ def check_virtual(text, disk_boot=False):
         text = text.replace(DISK_CMD, "").replace("CONFIG_CMDLINE_FORCE=y\n", "")
     for key in BUILTINS:
         check(vm.get("CONFIG_" + key) == "y", f"Missing VM kernel driver {key}")
+    for key, value in BRD.items():
+        check(vm.get("CONFIG_" + key) == value, f"Unexpected RAM disk setting {key}")
     # Only the separate virtual kernel may have virtio-blk. Apply the rest of
     # the original virtual policy, including PCI and all real storage exclusions.
     v1["validate_config"](text.replace("CONFIG_VIRTIO_BLK=y\n", ""), virt=True)
@@ -58,7 +64,8 @@ def virtual_kernel(disk_boot=False):
     # VIRTIO is selected by VIRTIO_MMIO. The v1 hardware object tree is untouched.
     options = ["VIRTIO_MENU", *BUILTINS]
     run("bash", SRC / "scripts/config", "--file", config,
-        *(word for key in options for word in ("--enable", key)))
+        *(word for key in options for word in ("--enable", key)),
+        *(word for key, value in BRD.items() for word in ("--set-val", key, value)))
     if disk_boot:
         run("bash", SRC / "scripts/config", "--file", config, "--set-str", "CMDLINE", DISK_CMD,
             "--disable", "CMDLINE_EXTEND", "--enable", "CMDLINE_FORCE")
@@ -96,13 +103,18 @@ def build(target, stage):
 
 
 def command(kernel, mode):
-    check(mode in ("rescue", "system", "systemd", "combined"), "Unknown VM mode")
+    check(mode in ("rescue", "system", "systemd", "combined", "ram"), "Unknown VM mode")
     qemu = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "max",
             "-accel", "tcg", "-m", "1536", "-smp", "2", "-nodefaults", "-no-user-config",
             "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none",
             "-no-reboot", "-kernel", str(kernel)]
     args = "console=ttyAMA0 panic=-1"
-    if mode in ("rescue", "combined"):
+    if mode == "ram":
+        qemu[qemu.index("-m")+1] = "3072"
+        qemu += ["-initrd", "vm-ram.cpio.gz"]
+        args += (" rdinit=/sgl-ram-check sgl_virt_ram ro systemd.unit=multi-user.target"
+                 " systemd.show_status=yes systemd.log_target=console systemd.log_color=0")
+    elif mode in ("rescue", "combined"):
         qemu += ["-initrd", "combined.cpio.gz" if mode == "combined" else NAMES["rescue"]]
         args += " rdinit=/init sgl_virt_smoke"
     else:
@@ -121,8 +133,14 @@ def command(kernel, mode):
 def observed(mode, output):
     clean = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output)
     if any(s in clean for s in (b"Kernel panic", b"SYSTEM-ROOT-FAIL", b"PAYLOAD-FAIL", b"Entering emergency mode",
-                                b"Failed to mount root", b"Oops:")):
+                                b"Failed to mount root", b"Oops:", b"SGL-83QR: RAM-FAIL")):
         raise ValueError(f"Guest error during {mode}")
+    if mode == "ram":
+        for marker in RAM_STEPS:
+            _, sep, clean = clean.partition(b"SGL-83QR: " + marker)
+            if not sep:
+                return False
+        return observed("systemd", clean)
     if mode == "combined":
         return b"SGL-83QR: PAYLOAD-PASS" in clean and TESTS["rescue"] in clean
     if mode == "gpt":
@@ -247,6 +265,68 @@ def combined_preview(stage, kernel, report, record):
     return {payload.name: sha(payload), **rescue_preview(stage, payload, record, "combined")}
 
 
+def ram_archive(archive, digest):
+    """Only the VM gets an alternate rdinit. Preserve and recheck the exact root."""
+    join = runpy.run_path(str(TOOLS / "bundle-system.py"))
+    join["verify"](archive, digest)
+    trailer = None
+    for name, _, pos, _ in join["walk"](archive):
+        check(name != "sgl-ram-check", "VM entry already present")
+        if name == "TRAILER!!!":
+            trailer = pos
+    check(trailer is not None, "Missing archive trailer")
+    result = bytearray(archive[:trailer])
+    join["record"](result, 0x30000004, stat.S_IFREG | 0o755, "sgl-ram-check",
+                   (TOOLS / "ram-init").read_bytes())
+    join["record"](result, 0, 0, "TRAILER!!!", b"")
+    result += bytes(-len(result) % 512)
+    join["verify"](result, digest)
+    return result
+
+
+def boot_ram(stage, kernel, report):
+    combined = stage / "combined.cpio.gz"
+    check(sha(combined) == report["sha256"][combined.name], "Combined initrd changed")
+    archive = ram_archive(gzip.decompress(combined.read_bytes()), report["sha256"]["base.ext4"])
+    target = stage / "vm-ram.cpio.gz"
+    with target.open("xb") as stream:
+        with gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=0, compresslevel=2) as out:
+            out.write(archive)
+    del archive
+    smoke(stage, kernel, "ram")
+    return sha(target)
+
+
+def read_preview(dest, name, stage, report):
+    """Recheck a previous combined build without rebuilding or repacking the media."""
+    check(re.fullmatch(r"preview-[a-z0-9_]{8}", name), "Expected a preview directory name")
+    folder = dest / name
+    check(folder.is_dir() and not folder.is_symlink(), "Missing preview directory")
+    prior = folder / "preview-results.json"
+    check(prior.is_file() and not prior.is_symlink(), "Missing preview evidence")
+    evidence = json.loads(prior.read_text())
+    check(evidence["task"] == "all" and all(evidence["tests"].get(test) == "pass" for test in
+          ("rescue-efi", "system-boot", "systemd-multi-user", "virtual-gpt-efi-to-systemd",
+           "combined-boot-and-efi")), "Previous combined build is incomplete")
+    hashes = evidence["sha256"]
+    img = folder / "SGL-83QR-v1.2-combined-preview.img"
+    iso = img.with_suffix(".iso")
+    for media in (img, iso):
+        check(media.is_file() and not media.is_symlink() and sha(media) == hashes[media.name],
+              "Different combined media")
+    run(*PY, TOOLS / "make-v12-iso.py", "--verify", img, iso)
+    optical = runpy.run_path(str(TOOLS / "make-v12-iso.py"))
+    data = iso.read_bytes()
+    check(optical["sha"](data) == hashes[iso.name], "ISO changed before extraction")
+    initrd = stage / "combined.cpio.gz"
+    with initrd.open("xb") as out:
+        out.write(optical["read_iso"](data)["INITRD.GZ"])
+    check(sha(initrd) == hashes[initrd.name], "Unexpected combined initrd")
+    report["input_commit"] = evidence["commit"]
+    report["input_media"] = {f.name: hashes[f.name] for f in (img, iso)}
+    report["sha256"].update({key: hashes[key] for key in (initrd.name, "base.ext4")})
+
+
 def export_results(stage, dest, report):
     """Export evidence and validated preview media only. No VM disks or guest logs."""
     result = stage / "preview-results.json"
@@ -272,9 +352,11 @@ def export_results(stage, dest, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("task", choices=["all", "media", "rescue", "system"])
+    parser.add_argument("task", choices=["all", "media", "rescue", "system", "review"])
     parser.add_argument("dest", type=Path)
+    parser.add_argument("preview", nargs="?")
     args = parser.parse_args()
+    check((args.task == "review") == bool(args.preview), "Only review needs a preview name")
     check(sys.platform == "linux" and platform.machine() == "aarch64" and os.getuid() != 0,
           "Run scripts/next-wsl on the original ARM64 Linux builder")
     revision = os.environ["SGL_SOURCE_COMMIT"]
@@ -295,7 +377,7 @@ def main():
             print("Failed", name, str(e), flush=True)
             return None
 
-    if args.task in ("all", "media"):
+    if args.task in ("all", "media", "review"):
         attempt("v12-efi", lambda: media_test(args.dest, record))
     if args.task != "media":
         kernel = attempt("vm-kernel", virtual_kernel)
@@ -304,6 +386,10 @@ def main():
             # on vda2. Keep the direct-boot artifact for diskless rescue tests.
             kernel = Path(shutil.copyfile(kernel, stage / "direct-virtual-Image"))
             report["vm_kernel_sha256"] = sha(kernel)
+            if args.task == "review" and attempt("read-combined-media", lambda: read_preview(
+                    args.dest, args.preview, stage, report)):
+                report["ram_vm_initrd_sha256"] = attempt(
+                    "ram-to-systemd", lambda: boot_ram(stage, kernel, report))
             for target in NAMES:
                 if args.task not in ("all", target):
                     continue
@@ -328,6 +414,8 @@ def main():
                     stage, kernel, report, record))
                 if merged:
                     report["sha256"].update(merged)
+                    report["ram_vm_initrd_sha256"] = attempt(
+                        "ram-to-systemd", lambda: boot_ram(stage, kernel, report))
     report["finished_utc"] = datetime.now(timezone.utc).isoformat()
     export_results(stage, args.dest, report)
     print(json.dumps(report, indent=2))

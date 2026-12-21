@@ -1,0 +1,60 @@
+#!/bin/sh
+# PID 1 for the private QEMU test only. Never packaged in the Yoga images.
+[ "$$" -eq 1 ] || exit 1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+
+fail() {
+    echo "SGL-83QR: RAM-FAIL $1"
+    # The VM monitor ends the guest on this marker.
+    while :; do sleep 60; done
+}
+
+only_ram() {
+    set -- "$sys"/block/*
+    [ "$#" -eq 1 ] && [ "$1" = "$sys/block/ram0" ] &&
+        [ "$(cat "$1/dev")" = 1:0 ] && [ "$(cat "$1/ro")" = 0 ]
+}
+
+readonly_root() {
+    while read -r id parent dev subtree target opts rest; do
+        [ "$target" = /newroot ] || continue
+        [ "$subtree" = / ] && [ "$dev" = 1:0 ] || return 1
+        case ",$opts," in *,ro,*) ;; *) return 1 ;; esac
+        case "$rest" in *"- ext4 "*) return 0 ;; *) return 1 ;; esac
+    done < "$proc/self/mountinfo"
+    return 1
+}
+
+sys=/sys
+proc=/proc
+mount -t devtmpfs devtmpfs /dev || fail dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc -o ro,nosuid,nodev,noexec proc /proc || fail proc
+mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys || fail sysfs
+grep -qw sgl_virt_ram /proc/cmdline || fail flag
+tr '\000' '\n' < /sys/firmware/devicetree/base/compatible | grep -Fxq linux,dummy-virt || fail board
+only_ram && [ -b /dev/ram0 ] && [ ! -L /dev/ram0 ] &&
+    [ "$(stat -c '%t:%T' /dev/ram0)" = 1:0 ] || fail device
+echo "SGL-83QR: RAM-PID1"
+cd /payload || fail payload
+[ -f system.ext4 ] && [ ! -L system.ext4 ] && [ -f SHA256.TXT ] || fail files
+bytes=$(stat -c %s system.ext4) || fail size
+[ "$bytes" -gt 0 ] && [ "$bytes" -le 536870912 ] && [ "$((bytes % 4096))" -eq 0 ] || fail size
+actual=$(sha256sum system.ext4) && expected=$(cat SHA256.TXT) &&
+    [ "$actual" = "$expected" ] || fail checksum
+echo "SGL-83QR: PAYLOAD-PASS"
+# Only the single brd block device in this diskless guest is writable.
+dd if=system.ext4 of=/dev/ram0 bs=65536 || fail copy
+blockdev --setro /dev/ram0 && [ "$(cat /sys/block/ram0/ro)" = 1 ] || fail protect
+copied=$(dd if=/dev/ram0 bs=4096 count="$((bytes / 4096))" | sha256sum) || fail readback
+[ "${copied%% *}" = "${actual%% *}" ] || fail mismatch
+echo "SGL-83QR: RAM-READBACK-PASS"
+cd / || fail cd
+mkdir /newroot || fail directory
+mount -t ext4 -o ro,noload /dev/ram0 /newroot || fail ext4
+readonly_root || fail mountinfo
+grep -qx 'ID=sgl' /newroot/usr/lib/os-release || fail distro
+echo "SGL-83QR: RAM-ROOT-RO"
+umount /sys && umount /proc || fail unmount
+mount -o move /dev /newroot/dev || fail move
+exec switch_root /newroot /sbin/init

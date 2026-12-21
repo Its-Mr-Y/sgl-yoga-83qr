@@ -1,9 +1,11 @@
 """RAM payload staging and tamper tests, no filesystem tools or mounts."""
 import gzip
 from hashlib import sha256
+import os
 from pathlib import Path
 import runpy
 import stat
+import subprocess
 import tempfile
 import unittest
 
@@ -25,6 +27,72 @@ def synthetic():
 
 
 class Staging(unittest.TestCase):
+    def test_diskless_ram_guest(self):
+        args = vm["command"]("guest", "ram")
+        for flag in ("-drive", "-blockdev", "-device", "-dtb", "-bios"):
+            self.assertNotIn(flag, args)
+        self.assertEqual(args[args.index("-nic")+1], "none")
+        self.assertIn("-no-user-config", args)
+        self.assertIn("-nodefaults", args)
+        self.assertEqual(args[args.index("-initrd")+1], "vm-ram.cpio.gz")
+        self.assertIn("rdinit=/sgl-ram-check sgl_virt_ram", args[-1])
+        steps = [b"SGL-83QR: " + step + b"\r\n" for step in vm["RAM_STEPS"]]
+        steps.append(b"systemd[1]: Reached target multi-user.target")
+        self.assertTrue(vm["observed"]("ram", b"".join(steps)))
+        for idx in range(len(steps)):
+            self.assertFalse(vm["observed"]("ram", b"".join(steps[:idx] + steps[idx+1:])))
+        self.assertFalse(vm["observed"]("ram", b"".join(reversed(steps))))
+        with self.assertRaises(ValueError):
+            vm["observed"]("ram", b"".join(steps) + b"\nSGL-83QR: RAM-FAIL copy")
+
+    def test_vm_init_stays_out_of_hardware_media(self):
+        archive, root, digest = synthetic()
+        combined = m["bundle"](archive, root, digest)
+        private = vm["ram_archive"](combined, digest)
+        original = {n: (mode, data) for n, mode, _, data in m["walk"](combined)}
+        after = {n: (mode, data) for n, mode, _, data in m["walk"](private)}
+        self.assertNotIn("sgl-ram-check", original)
+        self.assertEqual(after.pop("sgl-ram-check"),
+                         (stat.S_IFREG | 0o755, (ROOT / "scripts/ram-init").read_bytes()))
+        self.assertEqual(after, original)
+        with self.assertRaises(ValueError):
+            vm["ram_archive"](private, digest)
+        with self.assertRaises(ValueError):
+            vm["ram_archive"](combined, "0"*64)
+
+    @unittest.skipUnless(os.name == "posix", "requires a POSIX shell")
+    def test_ram_disk_guards(self):
+        script = ROOT / "scripts/ram-init"
+        subprocess.run(["sh", "-n", script], check=True)
+        code = script.read_text()
+        helpers = code[code.index("only_ram()"):code.index("\nsys=/sys")]
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            block = base / "block/ram0"
+            block.mkdir(parents=True)
+            (base / "self").mkdir()
+            info = base / "self/mountinfo"
+            good = "19 1 1:0 / /newroot ro,relatime - ext4 /dev/ram0 ro\n"
+            info.write_text(good)
+            (block / "ro").write_text("0\n")
+            (block / "dev").write_text("1:0\n")
+
+            def accepted():
+                # Evaluate only predicate functions using temporary plain files.
+                snippet = 'sys="$1"\nproc="$1"\n' + helpers + "\nonly_ram && readonly_root\n"
+                return subprocess.run(["sh", "-c", snippet, "fixture", td]).returncode == 0
+
+            self.assertTrue(accepted())
+            for old, new in [("ro,", "rw,"), ("ext4", "tmpfs"), ("1:0", "1:1"), ("/newroot", "/")]:
+                info.write_text(good.replace(old, new))
+                self.assertFalse(accepted())
+            info.write_text(good)
+            (block / "dev").write_text("8:0\n")
+            self.assertFalse(accepted())
+            (block / "dev").write_text("1:0\n")
+            (block.parent / "vda").mkdir()
+            self.assertFalse(accepted())
+
     def test_preserve_and_verify(self):
         archive, root, digest = synthetic()
         result = m["bundle"](archive, root, digest)

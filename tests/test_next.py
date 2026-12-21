@@ -59,9 +59,12 @@ class PreviewTests(unittest.TestCase):
         virtual = cfg["board"].replace(cfg["line"], '""').replace("CONFIG_CMDLINE_FORCE=y\n", "")
         virtual += "CONFIG_SERIAL_AMBA_PL011=y\nCONFIG_SERIAL_AMBA_PL011_CONSOLE=y\n"
         virtual += "".join(f"CONFIG_{v}=y\n" for v in h["BUILTINS"] if f"CONFIG_{v}=y" not in virtual)
+        virtual += "".join(f"CONFIG_{k}={v}\n" for k, v in h["BRD"].items())
         disk = virtual.replace('CONFIG_CMDLINE=""', 'CONFIG_CMDLINE="' + h["DISK_CMD"] + '"')
         disk += "CONFIG_CMDLINE_FORCE=y\n"
         h["check_virtual"](virtual)
+        with self.assertRaises(ValueError):
+            h["check_virtual"](virtual.replace("CONFIG_BLK_DEV_RAM_COUNT=1", "CONFIG_BLK_DEV_RAM_COUNT=2"))
         h["check_virtual"](disk, True)
         for text, gpt in [(virtual, False), (disk, True)]:
             with self.assertRaises(ValueError):
@@ -168,6 +171,16 @@ class PreviewTests(unittest.TestCase):
             self.assertFalse((second / stage.name / label).exists())
 
     def test_no_malformed_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for name in ("/dev/sda", "../preview-1234abcd", "preview-1234abcd/other", "preview-*"):
+                with self.assertRaisesRegex(ValueError, "Expected a preview"):
+                    h["read_preview"](base, name, base, {})
+            folder = base / "preview-abcd_123"
+            folder.mkdir()
+            (folder / "preview-results.json").write_text('{"task":"all","tests":{}}')
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                h["read_preview"](base, folder.name, base, {})
         bad = vm["synthetic"](123456)
         bad["partitions"][1]["first_lba"] = 1
         with self.assertRaises(ValueError):
