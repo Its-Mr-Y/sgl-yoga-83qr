@@ -2,6 +2,15 @@
 
 **Experimental port in development.** [Build and check the RAM-only v1 image](docs/V1.md). No hardware boot or install is confirmed. The first build deliberately excludes the NVMe driver. The long-term goal is a Windows-free native UEFI installation of Space Grade Linux with a graphical workstation and Space ROS. This is an independent port.
 
+## First v1 build completed on 2026-12-21
+
+[Build record and checksums](docs/results/v1-build.json) for source commit `fff77ee577c5`. The 67,215,360-byte `SGL-83QR-v1.iso` is a RAM-only diagnostic. No disk installation or hardware boot has been performed.
+
+- BitBake reported all 2,067 tasks successful, including 399 reused tasks. The host was Ubuntu 26.04 on AArch64 WSL 2, outside the release's validated host list.
+- The SGL initramfs booted on QEMU virt using the virtual test kernel. This test did not exercise the Yoga kernel, physical UEFI or laptop peripherals.
+- The Linux 7.4 Yoga EFI kernel and matching device tree built successfully. Both Linux and Windows verified the hybrid ISO, including its GPT, El Torito entry, FAT32 boot files and checksums.
+- The xorriso warning concerns file extraction. The ARM64 loader is in the embedded EFI system partition. Copying only the files shown when mounting the ISO omits that partition. Preserve the complete image.
+
 ## If starting with an empty SSD
 
 An empty laptop cannot clone a repository on its own. Use another computer to prepare an external ARM64 Linux system **known to boot this board**, or use a separate Linux build host. Keep the internal SSD untouched until an SGL USB image has been built and tested. Have a separate bootable recovery USB and power supply. No disk-writing operation is provided here.
@@ -37,10 +46,10 @@ These use the [official meta-sgl build flow](https://github.com/Space-Grade-Linu
 
 ## Native hardware and the mission workstation
 
-See [PORT.md](docs/PORT.md) for board evidence, remaining work, acceptance criteria and what to preserve. **Never flash the QEMU output to the Lenovo.** No native SGL build, hardware verification or flight qualification is claimed.
+See [PORT.md](docs/PORT.md) for board evidence, remaining work, acceptance criteria and what to preserve. **Never flash the QEMU output to the Lenovo.** Hardware testing and flight qualification remain outstanding.
 
 `reference/ubuntu-probe/` contains earlier Mac-based diagnostic work, isolated from SGL. Its stock Ubuntu filesystem, installer components and mainline test kernel are **not SGL**. It only reached GNOME in a generic ARM64 VM. Its NVMe blacklist intentionally prevents using it to install on the SSD. The source and checksum are included; not the 4.64 GB ISO, proprietary firmware, user data or build caches. Notes there about Windows are historical, not prerequisites.
 
-## Baseline checks
+## Original upstream profile checks
 
 Fetched the pinned public SGL revision, verified the reference board DTS against Linux v7.4 and traversed the YAML includes for all three profiles. These are static checks, not `kas build`, BitBake, ROS or hardware tests. No disk was installed or modified on the target. Upstream files retain their own licenses.
