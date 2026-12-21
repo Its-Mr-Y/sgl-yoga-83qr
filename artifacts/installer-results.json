@@ -1,0 +1,36 @@
+{
+  "commit": "d4e84094133c224371779eb0898a1b3e5b5b381e",
+  "variant": "ssd-only",
+  "base_img_sha256": "d5beab20d75d29aa6232553a7fe562058872eee36289e32c051b024312668680",
+  "sha256": {
+    "SGL-83QR-v1.3.1-Xfce-installer.img": "675147098a0c143b6245ced9e7587a6e3db511cdcc91c4ed78c698ae6cde7e83",
+    "SGL-83QR-v1.3.1-Xfce-installer.iso": "8e012164778d89a8cc85bed3449167c1ad4565946ead025a2e755eed2e6cdbed",
+    "EFI/BOOT/BOOTAA64.EFI": "2996321b1d2749a561e32b020c6efbb2e377347ab936c87c71a3f695edd70715",
+    "SGL.EFI": "94d4d2fb0b7f42994ad66e7e5e9f2f66e4d4a504082288592cb08fcd763f038b",
+    "YOGA.DTB": "77c083513aad423667db36fc887d2ef42eb96f60502a3372e3d8704ad3b7bf37",
+    "INITRD.GZ": "24e41558c0c8842c85e857e56fc41b01016772fd49af7789ed486c5bd438e6a7",
+    "SHA256.TXT": "eb30a218e0d6dfb8214e8ccb1b3c2ed01ee7ddc08ef65009f78adfd67145ff00",
+    "init": "16ad40de9046165c3e6699d3f551e1aca620b5109b84304cf5a25e781f6e928d",
+    "install-mode": "58df377d12c5d12119baad2d248186f4c3c74c7c3dce3466d70e36a8c86c3a4c",
+    "payload/BOOTAA64.EFI": "2996321b1d2749a561e32b020c6efbb2e377347ab936c87c71a3f695edd70715",
+    "payload/SGL.EFI": "94d4d2fb0b7f42994ad66e7e5e9f2f66e4d4a504082288592cb08fcd763f038b",
+    "payload/YOGA.DTB": "77c083513aad423667db36fc887d2ef42eb96f60502a3372e3d8704ad3b7bf37",
+    "payload/INITRD.GZ": "10f207efe8bea3079cd03d9619847f6084acfb69976298fe208ad22d115c6030",
+    "payload/system.ext4": "591362e390963b7a2002e262f0b9611dcdad5c7f6eefce9f2f06e52a243be6ac",
+    "payload/SHA256.TXT": "25fba269eaf4efdba50d73f77a0bb16416e4b85af9110e226c37a7a6d84eefd6"
+  },
+  "tests": {
+    "dtb-diff": "pass",
+    "payload-comparison": "pass",
+    "media-readback": "pass"
+  },
+  "hardware": "untested",
+  "emulation": "not repeated",
+  "disabled": [
+    "/soc@0/pcie@1bf0000",
+    "/soc@0/phy@1bf6000",
+    "/soc@0/pcie@1c00000",
+    "/soc@0/phy@1c06000"
+  ],
+  "zlib": "1.3.2"
+}
