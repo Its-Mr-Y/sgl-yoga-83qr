@@ -1,0 +1,15 @@
+# Both targets are payloads. Neither one is an EFI disk image.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-system.yml
+
+target:
+  - sgl-yoga-disk
+  - sgl-yoga-installer
+
+local_conf_header:
+  yoga_install: |
+    # Keep the physical terminal local. The system profile already removes
+    # EFI packaging and the networkd, resolved and timesyncd services.
+    SERIAL_CONSOLES = ""

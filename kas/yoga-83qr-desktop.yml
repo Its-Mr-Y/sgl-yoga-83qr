@@ -1,0 +1,17 @@
+# Graphical SGL root and installer tools. No host disk operations.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-install.yml
+
+target:
+  - sgl-yoga-installer
+  - sgl-yoga-desktop
+
+local_conf_header:
+  yoga_desktop: |
+    DISTRO_FEATURES:append = " x11 pam xattr acl ipv4 ipv6"
+    DISTRO_FEATURES:remove = "wayland opengl vulkan"
+    VIRTUAL-RUNTIME_graphical_init_manager = "lxdm"
+    XSERVER = "xserver-xorg xf86-video-modesetting xf86-video-fbdev xf86-input-libinput"
+    DISTRO_TYPE = "release"
