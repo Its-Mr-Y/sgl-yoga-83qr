@@ -46,7 +46,7 @@ The [first integrated run](results/installer-preview.json) took 13 minutes on th
 | Original v1.2 comparison | The initial run exited 1 because the local IMG had been rebuilt and differed in disk metadata. The exact published IMG was recovered from its XZ archive. Both originals passed Windows verification and all three virtual EFI paths in the follow-up review. |
 | Diskless RAM boot | The follow-up extracted the combined ISO's initramfs and checked its hash. A QEMU-only entry point verified the embedded ext4, checked the RAM disk readback and read-only mount, then handed control to systemd. The guest reached multi-user with no attached drives. |
 
-The 105 MiB combined ISO uses the same Yoga kernel, EFI loader and device tree as v1.2. Its payload is a minimal SGL base with a locked root account. Hardware boot to PID 1, input, display stability, recovery and internal storage support remain open. See the [hardware acceptance criteria](PORT.md).
+The 105 MiB combined ISO uses the same Yoga kernel, EFI loader and device tree as v1.2. Its payload is a minimal SGL base with a locked root account. The [physical trial](HARDWARE-TRIAL.md) confirmed rescue PID 1, console input and manual shutdown. Extended stability, recovery and internal storage support remain open. See the [hardware acceptance criteria](PORT.md).
 
 ## What to record in a supervised hardware trial
 

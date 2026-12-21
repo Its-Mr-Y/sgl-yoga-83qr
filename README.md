@@ -1,6 +1,6 @@
 # Space Grade Linux • Yoga Slim 7x Gen 11 (83QR)
 
-**Use [v1.2 Mahua](docs/V1.2.md) for the X2E-80-100.** The Lenovo 83QR model covers several chips. The earlier 18-core device tree does not match this 12-core configuration. Booting v1.1 on the laptop reached the Linux kernel, then video output stopped and the machine restarted. The first 12-core image has passed virtual USB firmware checks. Physical boot to SGL userspace remains unconfirmed.
+**[First interactive bare-metal boot confirmed](docs/HARDWARE-TRIAL.md).** The [v1.2 Mahua](docs/V1.2.md) combined preview reached SGL rescue userspace on the 12-core X2E-80-100. The owner demonstrated keyboard input, diagnostics, payload verification and a manual shutdown. The Lenovo 83QR model covers several chips. The earlier 18-core device tree does not match this configuration.
 
 This independent port targets a Windows-free native UEFI installation of Space Grade Linux with a graphical workstation and Space ROS. These test images only run in RAM. The diagnostic kernel excludes PCI and NVMe. There is no disk installer yet.
 
