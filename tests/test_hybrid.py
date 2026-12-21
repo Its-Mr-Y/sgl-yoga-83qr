@@ -1,8 +1,10 @@
 """Host checks. With work/SGL-83QR-v1.2.img the tests also exercise real payloads."""
 from contextlib import redirect_stdout
 import io
+import json
 from pathlib import Path
 import runpy
+import tempfile
 import unittest
 
 
@@ -26,12 +28,19 @@ class Hybrid(unittest.TestCase):
 
     @unittest.skipUnless(raw.is_file(), "requires v1.2 build output")
     def test_image(self):
-        original = raw.read_bytes()
-        with redirect_stdout(io.StringIO()):
-            iso["audit"]["main"](raw)
+        with redirect_stdout(io.StringIO()), tempfile.TemporaryDirectory() as tmp:
+            optical = raw.with_suffix(".iso")
+            source = raw
+            release = json.loads((ROOT / "docs/results/v12-build.json").read_text())
+            if optical.is_file() and iso["sha"](optical.read_bytes()) == release["iso_sha256"]:
+                # A local rebuild can differ from the IMG paired with the published ISO.
+                preview = runpy.run_path(str(ROOT / "scripts/test-next.py"))
+                source = preview["published_copy"](raw.parent, Path(tmp), raw.name,
+                                                   release["usb_image_bytes"], release["sha256"][raw.name])
+            original = source.read_bytes()
+            iso["audit"]["main"](source)
             image = iso["build"](original)
             result = iso["verify"](image, original)
-            optical = raw.with_suffix(".iso")
             if optical.is_file():
                 self.assertEqual(result, iso["sha"](optical.read_bytes()))
             kernel = iso["read_iso"](image)["SGL.EFI"]

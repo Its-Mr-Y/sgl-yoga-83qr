@@ -4,7 +4,7 @@ The [v1.2 trial](V1.2.md) and its published IMG/ISO are RAM diagnostics. The cod
 
 ## Run the preview
 
-Use the original non-root ARM64 Ubuntu WSL account, v1/v1.2 build cache, kas 5.5 virtual environment and an ext4 Linux home. The cache supplies the Linux 7.4 source, successful virtual kernel configuration, Linux tools, pinned layers and v1.2 kernel and loader. Keep both uncompressed v1.2 images and their checksum files in the repository's private `work/` directory. The media check expects the exact [published hashes](results/v12-build.json). Rebuilt media can differ in FAT timestamps and disk IDs.
+Use the original non-root ARM64 Ubuntu WSL account, v1/v1.2 build cache, kas 5.5 virtual environment and an ext4 Linux home. The cache supplies the Linux 7.4 source, successful virtual kernel configuration, Linux tools, pinned layers and v1.2 kernel and loader. Keep both published v1.2 images in the repository's private `work/` directory, either uncompressed or with their `.xz` suffixes. Rebuilt media can differ in FAT timestamps and disk IDs. If an uncompressed file is absent or different, the test looks for its XZ archive. It checks the exact decompressed size and [published SHA-256](results/v12-build.json) in a temporary directory before starting QEMU. Both originals remain untouched.
 
 Run `bash scripts/next-wsl` from this checkout. The launcher snapshots selected source files into a new Linux directory, takes the existing build lock, runs the tests and uses the original BitBake cache. Linux build tools may download missing sources. No supervisor rights or new WSL settings are requested. Each guest has no network or host device passthrough. The script never changes the running Windows boot configuration.
 

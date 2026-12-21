@@ -1,5 +1,8 @@
 """Exercise VM policies and GPT bytes with synthetic data and no block devices."""
+from contextlib import redirect_stdout
+from hashlib import sha256
 import io
+import lzma
 from pathlib import Path
 import runpy
 import tempfile
@@ -13,6 +16,45 @@ cfg = runpy.run_path(str(ROOT / "tests/test_config.py"))
 
 
 class PreviewTests(unittest.TestCase):
+    def test_published_media(self):
+        name, data = "trial.img", b"published"
+        digest = sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            source = Path(tmp)
+            raw = source / name
+            backup = source / (name + ".xz")
+            for index, content in enumerate((data, b"regenerated", None)):
+                output = source / str(index)
+                output.mkdir()
+                if content is None:
+                    raw.unlink()
+                else:
+                    raw.write_bytes(content)
+                backup.write_bytes(b"unused" if index == 0 else lzma.compress(data))
+                args = (source, output, name, len(data), digest)
+                self.assertEqual(h["published_copy"](*args).read_bytes(), data)
+                self.assertEqual((output / (name + ".sha256")).read_bytes(),
+                                 f"{digest}  {name}\n".encode())
+                with self.assertRaises(FileExistsError):
+                    h["published_copy"](*args)
+                self.assertEqual(raw.read_bytes() if raw.exists() else None, content)
+
+    def test_reject_unpublished_media(self):
+        data = b"published"
+        bad = [None, b"damaged", lzma.compress(data)[:-3]]
+        bad.extend(lzma.compress(d) for d in (data[:-1], data + b"!", data.upper()))
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            source = Path(tmp)
+            (source / "trial.iso").write_bytes(data.upper())
+            for index, content in enumerate(bad):
+                output = source / str(index)
+                output.mkdir()
+                if content is not None:
+                    (source / "trial.iso.xz").write_bytes(content)
+                with self.subTest(index=index), self.assertRaises(ValueError):
+                    h["published_copy"](source, output, "trial.iso", len(data), sha256(data).hexdigest())
+                self.assertFalse((output / "trial.iso.sha256").exists())
+
     def test_vm_only_kernel(self):
         virtual = cfg["board"].replace(cfg["line"], '""').replace("CONFIG_CMDLINE_FORCE=y\n", "")
         virtual += "CONFIG_SERIAL_AMBA_PL011=y\nCONFIG_SERIAL_AMBA_PL011_CONSOLE=y\n"
@@ -106,7 +148,7 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(disk.getvalue(), b"b"*512 + b"a"*1024 + b"b"*512)
 
     def test_only_verified_previews_exported(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             stage = Path(tmp) / "preview-test"
             dest = Path(tmp) / "copies"
             stage.mkdir()

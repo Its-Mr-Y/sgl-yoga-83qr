@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import lzma
 import os
 from pathlib import Path
 import platform
@@ -183,12 +184,43 @@ def rehearse(payload, stage):
     return sha(kernel)
 
 
+def published_copy(dest, directory, name, length, digest):
+    """A rebuild may have fresh FAT timestamps. Test only the published bytes."""
+    target = directory / name
+    for suffix in ("", ".xz"):
+        src = dest / (name + suffix)
+        if not src.is_file() or src.is_symlink():
+            continue
+        if not suffix and (src.stat().st_size != length or sha(src) != digest):
+            print(name, "differs from release. Looking for verified XZ backup.")
+            continue
+        try:
+            with (lzma.open(src, "rb") if suffix else src.open("rb")) as inp, target.open("xb") as out:
+                remaining = length
+                while remaining:
+                    block = inp.read(min(remaining, 1024**2))
+                    check(block, f"Short media input {src.name}")
+                    out.write(block)
+                    remaining -= len(block)
+                check(not inp.read(1), f"Oversized media input {src.name}")
+        except (lzma.LZMAError, EOFError) as exc:
+            raise ValueError(f"Unreadable backup {src.name}") from exc
+        check(sha(target) == digest, f"Unpublished content in {src.name}")
+        with (directory / (name + ".sha256")).open("xb") as checksum:
+            checksum.write(f"{digest}  {name}\n".encode())
+        print("Verified published input", src.name, digest, flush=True)
+        return target
+    raise ValueError(f"Need the published {name} or {name}.xz in work/")
+
+
 def media_test(dest, record):
-    img, iso = (dest / ("SGL-83QR-v1.2." + ext) for ext in ("img", "iso"))
-    check(img.is_file() and iso.is_file() and sha(img) == record["sha256"][img.name]
-          and sha(iso) == record["iso_sha256"], "Missing or changed published v1.2 media")
-    run(*PY, TOOLS / "make-v12-iso.py", "--verify", img, iso)
-    run(*PY, TOOLS / "test-efi-media.py", iso, img)
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        name = "SGL-83QR-v1.2.img"
+        img = published_copy(dest, folder, name, record["usb_image_bytes"], record["sha256"][name])
+        iso = published_copy(dest, folder, "SGL-83QR-v1.2.iso", record["iso_bytes"], record["iso_sha256"])
+        run(*PY, TOOLS / "make-v12-iso.py", "--verify", img, iso)
+        run(*PY, TOOLS / "test-efi-media.py", iso, img)
 
 
 def rescue_preview(stage, payload, record, label="rescue"):
