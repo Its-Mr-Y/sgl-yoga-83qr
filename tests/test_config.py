@@ -15,6 +15,16 @@ board = "".join(key + "=y\n" for key in required) + "CONFIG_CMDLINE=" + line + "
 
 
 class ConfigTests(unittest.TestCase):
+    def test_build_parallelism(self):
+        choose = build["parallelism"]
+        gib = 1024**2
+        jobs = build["JOBS"]
+        self.assertEqual(choose(False, 12, 16*gib), (2, jobs, jobs))
+        self.assertEqual(choose(True, 12, 10*gib), (3, min(4, jobs), 10))
+        limited = (2, min(4, jobs), min(4, jobs))
+        self.assertEqual(choose(True, 12, 10*gib-1), limited)
+        self.assertEqual(choose(True, 8, 16*gib), limited)
+
     def test_contract(self):
         self.assertTrue(set(required).isdisjoint(disabled))
         for key in ("CONFIG_BLK_DEV_NVME", "CONFIG_NVME_CORE", "CONFIG_USB_STORAGE",

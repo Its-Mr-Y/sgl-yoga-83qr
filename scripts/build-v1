@@ -24,6 +24,7 @@ BOARD = ROOT / "hardware" / (DTS + ".dts")
 BOARD_SHA = "daa28046e512767577e844691e6fa85e4f63e250ad36e21596f469f751a6b26c"
 LINUX_SHA = "59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6"
 JOBS = int(os.environ.get("SGL_JOBS", "4"))
+KERNEL_JOBS = JOBS
 PY = sys.executable
 ISO = OUT / "SGL-83QR-v1.iso"
 
@@ -31,6 +32,17 @@ ISO = OUT / "SGL-83QR-v1.iso"
 def require(condition, problem):
     if not condition:
         raise ValueError(problem)
+
+
+def parallelism(fast, cpus, available_kib):
+    """Return BitBake tasks, make jobs per recipe and independent kernel jobs."""
+    if not fast:
+        return 2, JOBS, JOBS
+    # Opt in to extra parallelism only with CPU and memory headroom in Linux.
+    # Read MemAvailable, not the VHD maximum size or the host's installed RAM.
+    if cpus < 12 or available_kib < 10 * 1024**2:
+        return 2, min(4, JOBS), min(4, JOBS)
+    return 3, min(4, JOBS), 10
 
 
 def heading(message):
@@ -96,7 +108,7 @@ def source():
 def make(*targets):
     cross = "aarch64-linux-gnu-" if platform.machine() == "x86_64" else ""
     run("make", "-s", "-C", SRC, f"O={OBJ}", "ARCH=arm64", "CROSS_COMPILE=" + cross,
-        f"-j{JOBS}", *targets)
+        f"-j{KERNEL_JOBS}", *targets)
 
 
 def configure(virt=False):
@@ -175,8 +187,9 @@ def native_kernel():
 
 
 def main():
+    global KERNEL_JOBS
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["configure", "kernel", "all"], default="all", nargs="?")
+    parser.add_argument("stage", choices=["configure", "kernel", "all", "fast"], default="all", nargs="?")
     stage = parser.parse_args().stage
     require(platform.system() == "Linux" and platform.machine() in ("aarch64", "x86_64"),
             "Use Linux on x86-64 or AArch64, including WSL 2")
@@ -188,8 +201,15 @@ def main():
     for path in (ROOT, WORK):
         require(capture("stat", "-f", "-c", "%T", path) not in ("9p", "drvfs", "vfat", "ntfs", "fuseblk"),
                 "Use the Linux filesystem for checkout and work")
+    mem = re.search(r"^MemAvailable:\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.M)
+    cpus = len(os.sched_getaffinity(0))
+    available = int(mem[1]) if mem else 0
+    tasks, jobs, KERNEL_JOBS = parallelism(stage == "fast", cpus, available)
+    print(f"Linux: {cpus} CPUs, {available / 1024**2:.1f} GiB available. "
+          f"BitBake: {tasks} tasks, make -j{jobs}. Kernel: -j{KERNEL_JOBS}.", flush=True)
     os.environ.update(SGL_WORK_DIR=str(WORK), KAS_WORK_DIR=str(WORK),
-                      KAS_BUILD_DIR=str(WORK / "build"), SGL_JOBS=str(JOBS))
+                      KAS_BUILD_DIR=str(WORK / "build"), SGL_JOBS=str(jobs),
+                      SGL_BB_TASKS=str(tasks))
     require(not capture("git", "status", "--porcelain", "--untracked-files=normal"),
             "Build from a clean committed checkout")
     heading("Test media tools before compiling")

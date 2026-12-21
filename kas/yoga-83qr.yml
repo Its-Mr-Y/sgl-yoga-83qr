@@ -12,6 +12,7 @@ machine: yoga-83qr
 distro: sgl
 env:
   SGL_JOBS: "4"
+  SGL_BB_TASKS: "2"
 target:
   - sgl-yoga-initramfs
 
@@ -39,6 +40,8 @@ local_conf_header:
     INHERIT += "rm_work"
     EXTRA_IMAGE_FEATURES = ""
     # Bounds for the 32 GB Yoga sharing RAM with Windows during a WSL build.
-    BB_NUMBER_THREADS = "2"
+    BB_NUMBER_THREADS = "${SGL_BB_TASKS}"
     PARALLEL_MAKE = "-j ${SGL_JOBS}"
+    # Delay scheduling additional tasks during memory pressure when PSI is available.
+    BB_PRESSURE_MAX_MEMORY = "20000"
     BB_DISKMON_DIRS = "STOPTASKS,${TMPDIR},5G,100K"
