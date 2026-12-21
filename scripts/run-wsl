@@ -9,6 +9,15 @@ stage=${1:-all}
 src=$(cd "$(dirname "$0")/.." && pwd -P)
 dest="$src/work"
 mkdir -p "$dest"
+export SGL_JOBS=${SGL_JOBS:-4} SGL_WORK_DIR="$HOME/sgl-83qr-build"
+[[ $SGL_JOBS =~ ^[1-9][0-9]*$ ]] || die "SGL_JOBS must be a positive integer."
+[[ $EUID != 0 ]] || die "Use a regular WSL 2 user."
+mkdir -p "$SGL_WORK_DIR"
+exec 9>"$SGL_WORK_DIR/wsl.lock"
+flock -n 9 || die "Another build is using $SGL_WORK_DIR."
+if [[ -s $dest/wsl-build.log ]]; then
+    cp -- "$dest/wsl-build.log" "$dest/wsl-build-$(date -u +%Y%m%dT%H%M%SZ).log"
+fi
 exec 3>&1 4>&2
 exec > >(tee "$dest/wsl-build.log") 2>&1
 logpid=$!
@@ -21,14 +30,9 @@ case "$ID:$VERSION_ID" in
     ubuntu:*|debian:*) echo "Experimental build host. The pinned Yocto release has not validated $PRETTY_NAME." ;;
     *) die "This dependency setup requires Ubuntu or Debian." ;;
 esac
-export SGL_JOBS=${SGL_JOBS:-4} SGL_WORK_DIR="$HOME/sgl-83qr-build"
-[[ $SGL_JOBS =~ ^[1-9][0-9]*$ ]] || die "SGL_JOBS must be a positive integer."
 [[ $HOME == /* && $HOME != *[[:space:]:]* && $(findmnt -n -o FSTYPE -T "$HOME") == ext4 ]] ||
     die "Use an ext4 Linux home without whitespace or colons."
-mkdir -p "$SGL_WORK_DIR"
 [[ $(findmnt -n -o FSTYPE -T "$SGL_WORK_DIR") == ext4 ]] || die "Use ext4 for the build."
-exec 9>"$SGL_WORK_DIR/wsl.lock"
-flock -n 9 || die "Another build is using $SGL_WORK_DIR."
 echo "Building $stage under $SGL_WORK_DIR"
 df -h "$SGL_WORK_DIR" "$dest"
 
@@ -50,7 +54,7 @@ find scripts meta-sgl-lenovo-glymur hardware kernel kas tests docs .gitignore RE
     -type f \( -name .gitignore -o -name '*.md' -o -name '*.py' -o -name '*.yml' -o -name '*.cfg' \
     -o -name '*.conf' -o -name '*.bb' -o -name '*.bbappend' -o -name init -o -path 'hardware/*.dts' \
     -o -path 'kernel/*.txt' -o -path scripts/sgl -o -path scripts/build-v1 -o -path scripts/run-wsl \
-    -o -path scripts/pack-iso -o -path scripts/verify-iso \) -print0 |
+    -o -path scripts/pack-iso -o -path scripts/verify-iso -o -path scripts/check-worker \) -print0 |
     select_sources | tar -cf - --null -T - | tar -xf - -C "$checkout"
 cd "$checkout"
 unset SGL_SOURCE_COMMIT
@@ -78,7 +82,12 @@ for pkg in "${packages[@]}"; do
     [[ $(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null) == installed ]] || missing+=("$pkg")
 done
 needs_locale=0
-locale -a | grep -ix 'en_US.utf8' >/dev/null || needs_locale=1
+# Check with Python just as the BitBake worker does. Ubuntu may provide
+# an archive or a directory of compiled locale files.
+locale_ok() {
+    python3 -c 'import locale; locale.setlocale(locale.LC_CTYPE, ("en_US", "UTF-8")); locale.setlocale(locale.LC_ALL, "en_US.UTF-8")' 2>/dev/null
+}
+locale_ok || needs_locale=1
 if (( ${#missing[@]} || needs_locale )); then
     echo "Missing Linux packages: ${missing[*]:-none}"
     (( !needs_locale )) || echo "The Linux en_US.UTF-8 locale also needs generating."
@@ -88,9 +97,13 @@ if (( ${#missing[@]} || needs_locale )); then
         sudo apt-get update
         sudo apt-get install --no-install-recommends "${missing[@]}"
     fi
-    (( !needs_locale )) || sudo localedef -i en_US -f UTF-8 en_US.UTF-8
+    if (( needs_locale )); then
+        sudo localedef --no-archive -i en_US -f UTF-8 /usr/lib/locale/en_US.utf8
+        locale_ok || die "Python still cannot select en_US.UTF-8."
+    fi
 fi
 export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+python3 -c 'import locale; print("Verified locale:", locale.setlocale(locale.LC_ALL, "en_US.UTF-8"))'
 git init -q
 git add .
 git -c user.name="Local SGL build" -c user.email=build@localhost commit -qm "83QR source snapshot"
@@ -98,7 +111,15 @@ venv="$SGL_WORK_DIR/venv"
 python3 -m venv --system-site-packages "$venv"
 source "$venv/bin/activate"
 python3 -m pip install 'kas==5.5' PyYAML
-python3 -u scripts/build-v1 "$stage"
+if python3 -u scripts/build-v1 "$stage"; then
+    echo "Build stage completed."
+else
+    rc=$?
+    if [[ -d $SGL_WORK_DIR/build ]]; then
+        bash "$src/scripts/check-worker" || echo "Worker diagnostic was unavailable."
+    fi
+    exit "$rc"
+fi
 if [[ $stage != configure ]]; then
     iso=SGL-83QR-v1.iso
     cd "$SGL_WORK_DIR/out"

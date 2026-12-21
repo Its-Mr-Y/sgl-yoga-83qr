@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Local diagnostic only. Use a disposable state directory, never the packaged rootfs.
+set -eu
+export PATH=/usr/local/bin:/usr/bin:/bin
+root="${SGL_WORK_DIR:-$HOME/sgl-83qr-build}"
+dest="$(cd "$(dirname "$0")/.." && pwd)/work"
+mkdir -p "$dest"
+test -d "$root/build" || { echo "Missing build directory"; exit 1; }
+(
+    cd "$root/build"
+    uname -rm
+    getconf GNU_LIBC_VERSION
+    python3 --version
+    locale -a | grep -iE '(utf8|utf-8)$' | head -n 10
+    for log in bitbake-cookerdaemon.log tmp*/log/cooker/*/console-latest.log; do
+        if [[ -f $log ]]; then
+            echo "Checking $log"
+            tail -n 300 "$log" | grep -Ei 'broken pipe|segfault|aborted|error:|libpseudo|undefined symbol|fatal|ImportError|ModuleNotFoundError|Traceback|pseudo:|GLIBC_|cannot open|permission denied|locale|exception|killed|failed to start|inconsistent|symbol lookup|assertion' | tail -n 22 || :
+        fi
+    done
+    for directory in tmp*/sysroots-components/aarch64/pseudo-native/usr; do
+        [[ -d $directory ]] || continue
+        prefix="$PWD/$directory"
+        echo "Checking $directory"
+        file "$prefix/bin/pseudo"
+        ls -l -g -o "$prefix/lib/pseudo"/lib*/libpseudo.so
+        ldd "$prefix/bin/pseudo" | grep -E 'not found|sqlite|libc\.' || :
+        scratch=$(mktemp -d)
+        ulimit -c 0
+        for exe in /usr/bin/python3 "$root/venv/bin/python3"; do
+            [[ -x $exe ]] || continue
+            echo "Checking $exe"
+            (cd "$scratch"
+             export PSEUDO_DISABLED=1 PSEUDO_BINDIR="$prefix/bin" PSEUDO_LIBDIR="$prefix/lib/pseudo/lib"
+             export PSEUDO_PREFIX="$prefix" PSEUDO_LOCALSTATEDIR="$scratch" PYTHONDONTWRITEBYTECODE=1
+             export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+             timeout 12 "$prefix/bin/pseudo" "$exe" -c '
+import sys, sqlite3, multiprocessing, locale
+print("worker Python started", sys.version.split()[0], flush=True)
+sys.path.insert(0, sys.argv[1])
+from bb import fetch2, utils
+utils.check_system_locale()
+print("BitBake imports and locale passed", locale.setlocale(locale.LC_CTYPE))
+' "$root/layers/bitbake/lib"
+            ) || echo "Python under pseudo exited $?"
+        done
+    done
+    dmesg 2>/dev/null | grep -Ei 'segfault|oom-kill|killed process|libpseudo|unhandled.*fault' | tail -n 5 || :
+) 2>&1 | sed -E 's@/home/[^/ ]+@/home/user@g' | tee "$dest/worker-check.log"
