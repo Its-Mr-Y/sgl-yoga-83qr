@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Deterministic ARM64 hybrid ISO for the verified 83QR Mahua raw image.
+
+The EFI system partition starts at 1 MiB in both media. Preserve the complete
+FAT volume. Provide the same files on ISO9660 so an extracting USB writer also
+gets the fallback loader, kernel, DTB, initramfs and payload manifest.
+"""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import runpy
+import struct
+import sys
+import uuid
+import zlib
+
+audit = runpy.run_path(str(Path(__file__).with_name("audit-v12.py")))
+media = audit["media"]
+check = media["require"]
+v1 = media["v1"]
+BLOCK = 2048
+OFFSET = media["OFFSET"]
+CATALOG = 24
+DIRS = ("", "EFI", "EFI/BOOT")
+PATHS = (*media["NAMES"], "SHA256.TXT")
+INFO = (
+    "Space Grade Linux | Lenovo 83QR | X2E-80-100 | ARM64 UEFI | Mahua\r\n"
+    "Experimental RAM-only diagnostic. No installer or NVMe driver.\r\n"
+    "Read the build record and recovery guidance before hardware use.\r\n"
+    "The EFI system partition and ISO directory contain the same boot files.\r\n"
+    "SHA256.TXT lists files relative to either root.\r\n"
+).encode("ascii")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def both(fmt, number):
+    return struct.pack("<" + fmt, number) + struct.pack(">" + fmt, number)
+
+
+def blocks(n):
+    return (n + BLOCK - 1) // BLOCK
+
+
+def directory_record(name, lba, size, is_dir):
+    record = bytearray(33 + len(name) + (len(name) % 2 == 0))
+    record[0] = len(record)
+    record[2:10] = both("I", lba)
+    record[10:18] = both("I", size)
+    record[18:25] = bytes([126, 12, 21, 0, 0, 0, 0])
+    record[25] = 2 if is_dir else 0
+    record[28:32] = both("H", 1)
+    record[32] = len(name)
+    record[33:33+len(name)] = name
+    return record
+
+
+def paths(endian):
+    # One-based parent index, directories at blocks 21 through 23.
+    data = bytearray()
+    for i, name in enumerate((b"\0", b"EFI", b"BOOT")):
+        data += struct.pack(endian+"BBIH", len(name), 0, 21+i, max(1, i))
+        data += name + bytes(len(name) % 2)
+    return data
+
+
+def boot_catalog():
+    cat = bytearray(BLOCK)
+    cat[0:2] = b"\x01\xef"
+    cat[4:28] = b"SGL 83QR ARM64".ljust(24)
+    cat[30:32] = b"\x55\xaa"
+    checksum = -sum(struct.unpack_from("<16H", cat)) & 0xffff
+    struct.pack_into("<H", cat, 28, checksum)
+    # UEFI 2.11 13.3.2.1 allows count 0/1 for a large EFI system partition.
+    struct.pack_into("<BBHBBHI", cat, 32, 0x88, 0, 0, 0, 0, 1, OFFSET // BLOCK)
+    return cat
+
+
+def iso9660(end, extents):
+    area = bytearray(OFFSET - 16*BLOCK)
+
+    def put(lba, data):
+        pos = (lba - 16) * BLOCK
+        check(0 <= pos and len(data) <= BLOCK and pos + len(data) <= len(area), "ISO overflow")
+        area[pos:pos+len(data)] = data
+
+    pvd = bytearray(BLOCK)
+    pvd[:7] = b"\1CD001\1"
+    pvd[8:40] = b"LINUX".ljust(32)
+    pvd[40:72] = b"SGL_83QR_V12".ljust(32)
+    pvd[80:88] = both("I", end)
+    pvd[120:132] = both("H", 1) + both("H", 1) + both("H", BLOCK)
+    pvd[132:140] = both("I", len(paths("<")))
+    struct.pack_into("<I", pvd, 140, 19)
+    struct.pack_into(">I", pvd, 148, 20)
+    pvd[156:190] = directory_record(b"\0", 21, BLOCK, True)
+    pvd[190:813] = b" " * 623
+    pvd[574:702] = b"SPACE GRADE LINUX 83QR RAM DIAGNOSTIC".ljust(128)
+    pvd[813:847] = b"2026122100000000\0" * 2
+    pvd[847:881] = b"0000000000000000\0" * 2
+    pvd[881] = 1
+    put(16, pvd)
+    boot = bytearray(BLOCK)
+    boot[:39] = b"\0CD001\1" + b"EL TORITO SPECIFICATION".ljust(32, b"\0")
+    struct.pack_into("<I", boot, 71, CATALOG)
+    put(17, boot)
+    put(18, b"\xffCD001\1")
+    put(19, paths("<"))
+    put(20, paths(">"))
+    for i, parent in enumerate(DIRS):
+        records = directory_record(b"\0", 21+i, BLOCK, True)
+        records += directory_record(b"\1", 21+max(0, i-1), BLOCK, True)
+        items = [(d, 21+j, BLOCK, True) for j, d in enumerate(DIRS) if d]
+        items += [(f, lba, size, False) for f, (lba, size) in extents.items()]
+        for path, lba, size, is_dir in sorted(items):
+            directory, _, name = path.rpartition("/")
+            if parent == directory:
+                label = (name if is_dir else name+";1").encode("ascii")
+                records += directory_record(label, lba, size, is_dir)
+        put(21+i, records)
+    put(CATALOG, boot_catalog())
+    return area
+
+
+def table(disk, image_size, identity):
+    last = len(disk)//512 - 1
+    first, stop = OFFSET//512, image_size//512 - 1
+    check(first >= 34 and stop <= last - 33, "ESP out of bounds")
+    # Protective MBR and two identical GPT entry arrays.
+    struct.pack_into("<B3sB3sII", disk, 446, 0, b"\0\2\0", 0xee, b"\xff"*3, 1, last)
+    disk[510:512] = b"\x55\xaa"
+    gpt = bytearray(128 * 128)
+    esp = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+    uid = uuid.uuid5(uuid.NAMESPACE_OID, "sgl-83qr-" + identity)
+    struct.pack_into("<16s16sQQQ72s", gpt, 0, esp.bytes_le, uuid.uuid5(uid, "efi").bytes_le,
+                     first, stop, 0, "SGL 83QR EFI".encode("utf-16le"))
+    for here, other, start in ((1, last, 2), (last, 1, last-32)):
+        header = bytearray(92)
+        struct.pack_into("<8sIIIIQQQQ16sQIII", header, 0, b"EFI PART", 0x10000, 92, 0, 0,
+                         here, other, 34, last-33, uid.bytes_le, start, 128, 128, zlib.crc32(gpt))
+        struct.pack_into("<I", header, 16, zlib.crc32(header))
+        disk[here*512:here*512+92] = header
+        disk[start*512:start*512+len(gpt)] = gpt
+
+
+def read_iso(disk):
+    """Walk the ISO root and two nested directories, checking both byte orders."""
+    pvd = disk[16*BLOCK:17*BLOCK]
+    check(pvd[80:88] == both("I", len(disk)//BLOCK) and pvd[128:132] == both("H", BLOCK),
+          "invalid PVD size")
+    check(disk[18*BLOCK:18*BLOCK+7] == b"\xffCD001\1", "missing ISO terminator")
+    for lba, endian in [(19, "<"), (20, ">")]:
+        data = paths(endian)
+        check(disk[lba*BLOCK:lba*BLOCK+len(data)] == data, "invalid path table")
+    contents = {}
+    pending = [("", struct.unpack_from("<I", pvd, 158)[0])]
+    visited = set()
+    while pending:
+        parent, lba = pending.pop()
+        check(parent in DIRS and parent not in visited and lba == 21+DIRS.index(parent), "bad ISO path")
+        visited.add(parent)
+        pos, end = lba*BLOCK, (lba+1)*BLOCK
+        while pos < end and disk[pos]:
+            n = disk[pos]
+            check(34 <= n <= end-pos, "bad directory record")
+            rec = disk[pos:pos+n]
+            pos += n
+            dest, size = struct.unpack_from("<I", rec, 2)[0], struct.unpack_from("<I", rec, 10)[0]
+            check(rec[2:18] == both("I", dest)+both("I", size), "ISO byte order mismatch")
+            label = rec[33:33+rec[32]]
+            if label in (b"\0", b"\1"):
+                continue
+            name = (parent+"/" if parent else "") + label.decode("ascii").removesuffix(";1")
+            if rec[25] & 2:
+                pending.append((name, dest))
+            else:
+                check(name not in contents and dest*BLOCK+size <= len(disk), "bad ISO extent")
+                contents[name] = disk[dest*BLOCK:dest*BLOCK+size]
+    check(visited == set(DIRS), "missing boot directory")
+    return contents
+
+
+def verify(disk, raw):
+    base, sectors = v1["find_esp"](disk)
+    check(base == OFFSET and base + sectors*512 == len(raw), "wrong ESP size")
+    check(disk[base:len(raw)] == raw[OFFSET:], "USB and ISO EFI volumes differ")
+    files = read_iso(disk)
+    read = v1["fat_reader"](disk, base, sectors)
+    check(set(files) == set(PATHS) | {"BOOT.CAT", "README.TXT"}, "unexpected ISO file list")
+    check(files["BOOT.CAT"] == boot_catalog() and files["README.TXT"] == INFO, "bad metadata")
+    for path in PATHS:
+        check(files[path] == read(path), f"ISO/FAT mismatch in {path}")
+    audit["audit"](audit["nodes"](files["YOGA.DTB"]))
+    return sha(disk)
+
+
+def build(raw):
+    read = v1["fat_reader"](raw, OFFSET, (len(raw)-OFFSET)//512)
+    files = {n: read(n) for n in PATHS}
+    files["README.TXT"] = INFO
+    # Put the ISO file copies after the original ESP so the raw and optical
+    # boot paths share the exact tested BPB, FAT chains, offsets and bytes.
+    loc = blocks(len(raw))
+    extents = {"BOOT.CAT": (CATALOG, BLOCK)}
+    for path, data in sorted(files.items()):
+        extents[path] = (loc, len(data))
+        loc += blocks(len(data))
+    total = (loc + 9 + 511) // 512 * 512
+    disk = bytearray(total*BLOCK)
+    table(disk, len(raw), sha(raw))
+    disk[16*BLOCK:OFFSET] = iso9660(total, extents)
+    disk[OFFSET:len(raw)] = raw[OFFSET:]
+    for name, payload in files.items():
+        start = extents[name][0]*BLOCK
+        disk[start:start+len(payload)] = payload
+    return disk
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify", action="store_true")
+    parser.add_argument("image", type=Path)
+    parser.add_argument("iso", type=Path)
+    args = parser.parse_args()
+    path = args.iso
+    sidecar = Path(str(path)+".sha256")
+    expected = media["verify"](args.image, mahua=True)
+    raw = args.image.read_bytes()
+    check(sha(raw) == expected and len(raw) % BLOCK == 0, "input changed or unaligned")
+    if not args.verify:
+        check(not any(os.path.lexists(p) for p in (path, sidecar)), "output already exists")
+        disk = build(raw)
+        digest = verify(disk, raw)
+        with path.open("xb") as f:
+            f.write(disk)
+        del disk
+        with sidecar.open("x", newline="\n") as f:
+            f.write(f"{digest}  {path.name}\n")
+    check(path.is_file() and sidecar.is_file(), "expected image and checksum")
+    digest = verify(path.read_bytes(), raw)
+    check(sidecar.read_text().split() == [digest, path.name], "ISO checksum mismatch")
+    print(digest, path.name)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, IndexError, struct.error) as exc:
+        sys.exit(f"ISO check stopped: {exc}")

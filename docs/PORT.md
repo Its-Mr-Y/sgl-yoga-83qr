@@ -3,13 +3,13 @@
 ## Confirmed by owner
 
 - Lenovo 83QR, Yoga Slim 7 14Q8Y11 / Yoga Slim 7x Gen 11, 32 GB RAM.
-- Snapdragon X2 Elite X2E-80-100, Qualcomm Oryon, ARM64 / Glymur. Not the older X1E80/83ED.
+- Snapdragon X2 Elite X2E-80-100, Qualcomm Oryon, ARM64, 12-core Mahua. The 18-core Glymur variant shares the 83QR model number.
 - Windows reports BIOS `TCCN37WW` dated 2026-05-20. The earlier handoff had an extra W. No firmware change is required by the builder.
 - Goal: option C, bare-metal Space Grade Linux only. The Yoga currently runs Windows and hosts the WSL 2 build. Preserve it, the recovery path and all partitions. The target state does not grant permission to erase a drive.
 
 ## Hardware reference
 
-`hardware/glymur-lenovo-yoga-slim7x.dts` is the unmodified [Linux v7.4 board source](https://github.com/torvalds/linux/blob/v7.4/arch/arm64/boot/dts/qcom/glymur-lenovo-yoga-slim7x.dts), BSD-3-Clause. Build the DTB from a matching kernel tree with its includes, not the single file. Compatible strings: `lenovo,yoga-slim7x-gen11`, `qcom,glymur`. Never use an X1 Elite or reference-board DTB.
+`hardware/glymur-lenovo-yoga-slim7x.dts` is the unmodified [Linux v7.4 board source](https://github.com/torvalds/linux/blob/v7.4/arch/arm64/boot/dts/qcom/glymur-lenovo-yoga-slim7x.dts), BSD-3-Clause. It describes the 18-core variant. For the X2E-80-100 apply the [v1.2 adaptation](V1.2.md) and compile against the matching kernel tree. Expect `lenovo,yoga-slim7x-gen11` and `qcom,mahua`. Never use an X1 Elite or a reference-board DTB.
 
 The DT asks for the following under `qcom/glymur/LENOVO/83QR/`:
 

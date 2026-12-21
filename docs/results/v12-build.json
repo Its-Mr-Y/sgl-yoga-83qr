@@ -1,0 +1,51 @@
+{
+  "commit": "53c758553de2ce258afb36dc62c5279182b3462a",
+  "date": "2026-12-21",
+  "v1_commit": "fff77ee577c55320c7a5636c1f70da2bc069a964",
+  "packages": {
+    "gnu-efi": "4.0.0-1",
+    "qemu-efi-aarch64": "2025.11-3ubuntu7.4"
+  },
+  "qemu_cpu": "neoverse-v1",
+  "qemu_usb_efi_markers": [
+    "SGL12-A",
+    "SGL12-B",
+    "SGL12-C",
+    "Loaded initrd from command line",
+    "Using DTB from command line",
+    "Exiting boot services"
+  ],
+  "hardware": "untested",
+  "sha256": {
+    "BOOTAA64.EFI": "2996321b1d2749a561e32b020c6efbb2e377347ab936c87c71a3f695edd70715",
+    "Image": "103716fb996183e507b6c4420c30e851a6b62cd7bb74fa2957a0975926c84dc2",
+    "mahua-lenovo-yoga-slim7x.dtb": "c6f44bf653b746db4d54de632d2ad1b7596e54edc3f5f45593ba78112ad56abf",
+    "sgl.cpio.gz": "de030e250d0ea613e8efd31911c3d0554c0934be2c9f1546f5fe31cab33bd890",
+    "SGL-83QR-v1.2.img": "ad4bad3d471e5e020669b5e0469a87f00c874d7c6617e01ce68a8aa766c8e7ea",
+    "v12.config": "610430772593c17adaf2d41e3beb21d66524da40a3e2f3a98c4f8d99583f46f9"
+  },
+  "board": "83QR X2E-80-100",
+  "soc": "qcom,mahua",
+  "cpu_clusters": [
+    6,
+    6
+  ],
+  "keep_bootcon": true,
+  "generated_dts_sha256": "b66679961226731994e43c7f1490fd5fd899dfd9ea2cf9effeb2602e658ff3e0",
+  "usb_image_bytes": 68157440,
+  "arm64_mtools_tests": "4 passed",
+  "windows_media_check": "pass",
+  "dtc_unique_unit_address_warnings": 34,
+  "simultaneously_enabled_pairs": 0,
+  "qemu_result": "Read-only USB boot up to the EFI stub message before ExitBootServices. VM stopped at that marker.",
+  "iso_sha256": "7c2c13e030d51f9faa70e55049c382f3174be0017620dd66c80ece9419298630",
+  "iso_bytes": 97517568,
+  "iso_checks": [
+    "identical EFI volume",
+    "GPT and El Torito",
+    "deterministic rebuild",
+    "tar and 7-Zip extraction, five matching files",
+    "seven corruption cases rejected"
+  ],
+  "qemu_iso": "untested"
+}
