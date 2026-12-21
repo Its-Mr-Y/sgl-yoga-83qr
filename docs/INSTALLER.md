@@ -35,3 +35,7 @@ This build command creates files in the project and Linux build directories. It 
 4. Package the separate hardware archive in manual mode. Audit the boot files and hybrid ISO. Test optical and USB boot with ARM64 virtual firmware through the EFI stub. This firmware test stops before the Yoga kernel runs on emulated hardware.
 
 A successful run exports `SGL-83QR-v1.3-Xfce-installer.iso`, a corresponding raw `.img`, both SHA-256 files and `installer-results.json` under a new `work/installer-*` directory. The report identifies the source commit and the hardware test status. No raw guest disk, password or system log is included. A passing virtual test cannot establish physical compatibility.
+
+## Restoring an archived build
+
+Use an image branch that includes the numbered raw image parts and the matching report under `artifacts/`. In an empty output directory, run `python3 /path/to/repo/scripts/restore-installer.py` to reconstruct the ISO and SHA-256 file. Add `--img` for the raw USB image. The helper verifies both recorded test results, the raw image hash and the hash of the reconstructed ISO. It refuses to replace existing files. The development branch contains the tools and source code only.

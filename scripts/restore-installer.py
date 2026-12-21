@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Recreate the v1.3 Xfce installer from raw IMG parts, without accessing devices."""
+import argparse
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import struct
+import sys
+
+
+HERE = Path(__file__).resolve().parent
+ISO = runpy.run_path(str(HERE / "make-v12-iso.py"))
+IMAGE = "SGL-83QR-v1.3-Xfce-installer.img"
+OPTICAL = IMAGE[:-3] + "iso"
+PART = 8 * 1024**2
+TESTS = {"vm-install-and-login": "pass", "efi": "pass"}
+
+
+def require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def regular(path, limit):
+    require(not path.is_symlink() and path.is_file(), f"Not a regular file: {path}")
+    size = path.stat().st_size
+    require(0 < size <= limit, f"Invalid size: {path}")
+    return size
+
+
+def report(folder):
+    require(folder.is_dir() and not folder.is_symlink(), "Expected an artifacts directory")
+    path = folder / "installer-results.json"
+    regular(path, 1024**2)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    require(isinstance(doc, dict) and doc.get("tests") == TESTS, "Both installer tests must pass")
+    hashes = doc.get("sha256")
+    for name in (IMAGE, OPTICAL):
+        require(isinstance(hashes, dict) and isinstance(hashes.get(name), str)
+                and re.fullmatch("[0-9a-f]{64}", hashes[name]), f"Missing or invalid hash: {name}")
+    return hashes
+
+
+def parts(folder):
+    return sorted(p for p in folder.iterdir() if p.name.startswith(IMAGE + ".")
+                  and p.name != IMAGE + ".sha256")
+
+
+def join(folder):
+    files = parts(folder)
+    require(1 <= len(files) <= 999, "Expected 1 to 999 IMG parts")
+    for i, path in enumerate(files, 1):
+        require(path.name == f"{IMAGE}.{i:03d}", f"Missing or unexpected IMG part at {i:03d}")
+        require(regular(path, PART) == PART or i == len(files), f"Short part: {path.name}")
+    raw = bytearray()
+    for path in files:
+        with path.open("rb") as stream:
+            data = stream.read(PART + 1)
+        require(0 < len(data) <= PART, f"Changed part: {path.name}")
+        raw.extend(data)
+    return raw
+
+
+def checked_iso(raw, hashes):
+    require(sha256(raw).hexdigest() == hashes[IMAGE], "IMG checksum mismatch")
+    disk = ISO["build"](raw, True)
+    require(ISO["verify"](disk, raw, True) == hashes[OPTICAL] == sha256(disk).hexdigest(),
+            "ISO checksum mismatch")
+    return disk
+
+
+def split(folder, source):
+    hashes = report(folder)
+    require(not parts(folder), "IMG parts already exist")
+    regular(source, PART * 999)
+    raw = source.read_bytes()
+    checked_iso(raw, hashes)
+    for i, start in enumerate(range(0, len(raw), PART), 1):
+        path = folder / f"{IMAGE}.{i:03d}"
+        with path.open("xb") as stream:
+            stream.write(raw[start:start+PART])
+    print(f"Stored {i} raw IMG parts in {folder}")
+
+
+def restore(folder, output, img=False):
+    hashes = report(folder)
+    path = output / (IMAGE if img else OPTICAL)
+    sidecar = path.with_name(path.name + ".sha256")
+    require(not any(os.path.lexists(p) for p in (path, sidecar)), "Output already exists")
+    raw = join(folder)
+    disk = checked_iso(raw, hashes)
+    with path.open("xb") as stream:
+        stream.write(raw if img else disk)
+    digest = sha256()
+    with path.open("rb") as stream:
+        while block := stream.read(PART):
+            digest.update(block)
+    require(digest.hexdigest() == hashes[path.name], "Restored file readback mismatch")
+    with sidecar.open("x", encoding="ascii", newline="\n") as stream:
+        stream.write(f"{digest.hexdigest()}  {path.name}\n")
+    print(digest.hexdigest(), path)
+    return path
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--artifacts", type=Path, default=HERE.parent / "artifacts",
+                        help="directory containing installer-results.json and raw parts")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--img", action="store_true", help="restore the raw IMG instead of the ISO")
+    modes.add_argument("--split", type=Path, metavar="IMG", help="create parts from a verified IMG")
+    args = parser.parse_args()
+    try:
+        if args.split:
+            split(args.artifacts, args.split)
+        else:
+            restore(args.artifacts, Path.cwd(), args.img)
+    except (OSError, ValueError, KeyError, IndexError, struct.error) as exc:
+        sys.exit(f"Installer archive error: {exc}")
