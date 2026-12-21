@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Read-only verification of a Space Grade Linux v1 ISO. Python standard library only."""
+
+import gzip
+from hashlib import sha256
+import mmap
+from pathlib import Path
+import struct
+import sys
+import uuid
+from zlib import crc32, error as ZlibError
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def u32(data, offset):
+    return struct.unpack_from("<I", data, offset)[0]
+
+
+def gpt(disk, lba, other):
+    header = bytearray(disk[lba * 512:(lba + 1) * 512])
+    require(header[:8] == b"EFI PART", "missing GPT")
+    size, crc = struct.unpack_from("<II", header, 12)
+    header[16:20] = bytes(4)
+    require(92 <= size <= 512 and crc32(header[:size]) == crc, "bad GPT header CRC")
+    here, backup, first, last = struct.unpack_from("<4Q", header, 24)
+    require((here, backup) == (lba, other) and 1 < first <= last < max(here, backup),
+            "invalid GPT bounds")
+    start, count, stride, crc = struct.unpack_from("<QIII", header, 72)
+    require(stride == 128 and 0 < count <= 4096, "unexpected GPT table size")
+    table = disk[start * 512:start * 512 + count * stride]
+    require(len(table) == count * stride and crc32(table) == crc, "bad GPT table CRC")
+    return bytes(header[40:72]), table
+
+
+def find_esp(disk):
+    require(len(disk) % 2048 == 0 and disk[510:512] == b"\x55\xaa" and disk[450] == 0xee,
+            "missing protective MBR or incomplete ISO")
+    end = len(disk) // 512 - 1
+    header, table = gpt(disk, 1, end)
+    require((header, table) == gpt(disk, end, 1), "GPT copies disagree")
+    first, last = struct.unpack_from("<QQ", header)
+    guid = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b").bytes_le
+    matches = [struct.unpack_from("<QQ", table, i + 32) for i in range(0, len(table), 128)
+               if table[i:i + 16] == guid]
+    require(len(matches) == 1, "expected one EFI system partition")
+    start, stop = matches[0]
+    require(first <= start <= stop <= last, "EFI partition outside usable LBAs")
+
+    require(disk[32768:32775] == b"\x01CD001\x01", "missing ISO9660 primary descriptor")
+    boot = disk[17 * 2048:18 * 2048]
+    require(boot.startswith(b"\x00CD001\x01EL TORITO SPECIFICATION"), "missing boot record")
+    pos = u32(boot, 71) * 2048
+    cat = disk[pos:pos + 2048]
+    require(cat[:2] == b"\x01\xef" and cat[30:34] == b"\x55\xaa\x88\x00" and
+            sum(struct.unpack_from("<16H", cat)) % 65536 == 0 and not any(cat[64:]),
+            "expected one valid UEFI-only no-emulation boot entry")
+    sectors, block = struct.unpack_from("<HI", cat, 38)
+    # UEFI 2.11 section 13.3.2.1 permits 0 or 1 for images larger than 65535 sectors.
+    require(block * 4 == start and sectors in (0, 1, stop - start + 1),
+            "El Torito and GPT point to different boot images")
+    print(f"GPT + UEFI El Torito: FAT32 at LBA {start}, {stop - start + 1} sectors")
+    return start * 512, stop - start + 1
+
+
+def fat_reader(disk, base, length):
+    """Read only short 8.3 names from this build's FAT32 volume, without mounting."""
+    bps, spc, reserved, copies = struct.unpack_from("<HBHB", disk, base + 11)
+    total, fatsz, _, root = struct.unpack_from("<4I", disk, base + 32)
+    data = reserved + copies * fatsz
+    require(bps == 512 and spc == 1 and reserved and copies == 2 and
+            data + 65525 <= total <= length and (total - data + 2) * 4 <= fatsz * bps and
+            disk[base + 510:base + 512] == b"\x55\xaa", "invalid FAT32 geometry")
+    fat_start = base + reserved * bps
+    fat = disk[fat_start:fat_start + fatsz * bps]
+    require(fat == disk[fat_start + len(fat):fat_start + 2 * len(fat)], "FATs disagree")
+
+    def chain(cluster):
+        result = bytearray()
+        seen = set()
+        while cluster < 0x0ffffff8:
+            require(2 <= cluster < total - data + 2 and cluster not in seen,
+                    "invalid or cyclic FAT chain")
+            seen.add(cluster)
+            pos = base + (data + cluster - 2) * bps
+            result.extend(disk[pos:pos + bps])
+            cluster = u32(fat, cluster * 4) & 0x0fffffff
+        return result
+
+    def read(path):
+        cluster = root
+        parts = path.split("/")
+        for index, part in enumerate(parts):
+            name, _, ext = part.partition(".")
+            key = f"{name:<8}{ext:<3}".encode("ascii")
+            directory = chain(cluster)
+            for off in range(0, len(directory), 32):
+                entry = directory[off:off + 32]
+                if entry[0] == 0:
+                    break
+                if entry[:11] == key and not entry[11] & 8:
+                    require(bool(entry[11] & 16) == (index < len(parts) - 1), f"bad path {path}")
+                    cluster = (int.from_bytes(entry[20:22], "little") << 16 |
+                               int.from_bytes(entry[26:28], "little"))
+                    size = u32(entry, 28)
+                    break
+            else:
+                raise ValueError(f"missing {path}")
+            require(entry[0] != 0, f"missing {path}")
+        content = chain(cluster)
+        require(0 < size <= len(content) < size + bps, f"incorrect FAT length for {path}")
+        del content[size:]
+        return content
+
+    return read
+
+
+def check_linux(kernel):
+    require(kernel[:2] == b"MZ" and kernel[56:60] == b"ARM\x64", "expected raw arm64 Image")
+    pe = u32(kernel, 60)
+    require(kernel[pe:pe + 6] == b"PE\0\0\x64\xaa" and kernel[pe + 24:pe + 26] == b"\x0b\x02"
+            and kernel[pe + 92:pe + 94] == b"\x0a\x00" and 0 < u32(kernel, pe + 40) < len(kernel),
+            "missing ARM64 PE32+ EFI application header or entry point")
+    for option in ("dtb=/YOGA.DTB", "initrd=/INITRD.GZ"):
+        require(option.encode("utf-16le") in kernel, f"EFI stub lacks built-in {option}")
+
+
+def check_initrd(image):
+    archive = gzip.decompress(image)
+    pos = 0
+    init = False
+    while True:
+        header = archive[pos:pos + 110]
+        require(len(header) == 110 and header[:6] in (b"070701", b"070702"), "bad newc header")
+        mode, size, namesz = (int(header[i:i + 8], 16) for i in (14, 54, 94))
+        pos += 110
+        name = archive[pos:pos + namesz]
+        require(name.endswith(b"\0"), "malformed cpio path")
+        if name == b"TRAILER!!!\0":
+            break
+        if name in (b"init\0", b"./init\0", b"/init\0"):
+            init = bool(mode & 0o111 and size)
+        pos = ((pos + namesz + 3) & ~3) + ((size + 3) & ~3)
+    require(init, "initramfs lacks executable /init")
+
+
+def verify(path, inputs):
+    require(path.is_file(), "expected an ISO file")
+    with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as disk:
+        read = fat_reader(disk, *find_esp(disk))
+        names = ("EFI/BOOT/BOOTAA64.EFI", "YOGA.DTB", "INITRD.GZ")
+        manifest = ""
+        for index, name in enumerate(names):
+            payload = read(name)
+            digest = sha256(payload).hexdigest()
+            manifest += f"{digest}  {name}\n"
+            if inputs:
+                require(inputs[index].is_file() and inputs[index].read_bytes() == payload,
+                        f"{name} differs from {inputs[index]}")
+            if index == 0:
+                check_linux(payload)
+            elif index == 1:
+                require(payload[:4] == b"\xd0\x0d\xfe\xed" and
+                        int.from_bytes(payload[4:8], "big") == len(payload) and
+                        b"lenovo,yoga-slim7x-gen11\0qcom,glymur\0" in payload,
+                        "expected Yoga Slim 7x Gen 11 Glymur DTB")
+            else:
+                check_initrd(payload)
+        require(manifest.encode() == read("SHA256.TXT"), "EFI payload checksum mismatch")
+        print(manifest, end="")
+        digest = sha256(disk).hexdigest()
+        sidecar = path.with_name(path.name + ".sha256")
+        if sidecar.is_file():
+            require(sidecar.read_text().split()[:1] == [digest], "ISO checksum mismatch")
+        print(f"{digest}  {path.name}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) not in (2, 5):
+        sys.exit("usage: verify-iso OUTPUT.iso [Image glymur-lenovo-yoga-slim7x.dtb initramfs.cpio.gz]")
+    try:
+        verify(Path(sys.argv[1]), list(map(Path, sys.argv[2:])))
+    except (OSError, ValueError, EOFError, struct.error, ZlibError) as e:
+        sys.exit(f"verify-iso: {e}")

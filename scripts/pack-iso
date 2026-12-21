@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Package the 83QR Linux EFI stub in one FAT32 image shared by GPT and El Torito."""
+
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def pack(inputs, output):
+    checksum = output.with_name(output.name + ".sha256")
+    for path in inputs:
+        if not path.is_file() or not path.stat().st_size:
+            sys.exit(f"Missing or empty input file: {path}")
+    for path in (output, checksum):
+        if path.is_symlink() or (path.exists() and not path.is_file()) or path in inputs:
+            sys.exit(f"Unsafe output path: {path}")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        root = Path(tmp)
+        optical = root / "iso"
+        optical.mkdir()
+        esp = root / "esp.fat"
+        iso = root / "image.iso"
+        payloads = dict(zip(("EFI/BOOT/BOOTAA64.EFI", "YOGA.DTB", "INITRD.GZ"), inputs))
+        manifest = optical / "SHA256.TXT"
+        manifest.write_text("".join(f"{digest(p)}  {name}\n" for name, p in payloads.items()))
+        (optical / "README.TXT").write_text(
+            "Space Grade Linux v1 | Lenovo Yoga Slim 7x Gen 11 (83QR) | ARM64 UEFI\n"
+            "Experimental RAM-only boot. The EFI system partition contains the kernel,\n"
+            "device tree and initramfs. SHA256.TXT lists paths relative to that partition.\n"
+            "Copying only the visible ISO files will omit the entire boot payload.\n"
+        )
+
+        # 512-byte clusters and at least 64 MiB keep this a true FAT32 volume.
+        # Reserve space for both FATs, directory entries and allocation rounding.
+        mib = 1024 * 1024
+        used = sum(p.stat().st_size for p in inputs)
+        size = max(64, (used + used // 16 + mib - 1) // mib + 4) * mib
+        with esp.open("xb") as f:
+            f.truncate(size)
+        subprocess.run(["mformat", "-i", esp, "-F", "-c", "1", "-T", str(size // 512),
+                        "-v", "SGL83QR", "::"], check=True)
+        for directory in ("EFI", "EFI/BOOT"):
+            subprocess.run(["mmd", "-i", esp, "::/" + directory], check=True)
+        for name, path in {**payloads, "SHA256.TXT": manifest}.items():
+            subprocess.run(["mcopy", "-i", esp, path, "::/" + name], check=True)
+
+        # A private output file avoids passing a user-supplied device to xorriso.
+        subprocess.run([
+            "xorriso", "-as", "mkisofs", "-V", "SGL_83QR_V1", "-r", "-no-pad",
+            "-append_partition", "2", "0xef", esp, "-appended_part_as_gpt",
+            "-e", "--interval:appended_partition_2:all::", "-no-emul-boot",
+            "-o", iso, optical,
+        ], check=True)
+        subprocess.run([sys.executable, Path(__file__).with_name("verify-iso"),
+                        iso, *inputs], check=True)
+        sidecar = root / "checksum"
+        sidecar.write_text(f"{digest(iso)}  {output.name}\n")
+        iso.replace(output)
+        sidecar.replace(checksum)
+        print(f"Created {output} and {checksum}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 5:
+        sys.exit("usage: pack-iso Image glymur-lenovo-yoga-slim7x.dtb initramfs.cpio.gz OUTPUT.iso")
+    try:
+        pack([Path(arg).absolute() for arg in sys.argv[1:4]], Path(sys.argv[4]).absolute())
+    except (OSError, subprocess.CalledProcessError) as e:
+        sys.exit(f"pack-iso: {e}")
