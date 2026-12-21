@@ -1,0 +1,78 @@
+#!/bin/sh
+# PID 1 for the 83QR bring-up image. No network, login, installer or disk mounts.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+stop_now() {
+    echo "Powering off the RAM test."
+    poweroff -f
+    echo "Poweroff returned. Waiting for a manual power off."
+    while :; do sleep 60; done
+}
+
+mount -t devtmpfs devtmpfs /dev || stop_now
+exec </dev/console >/dev/console 2>&1
+mount -t proc -o ro,nosuid,nodev,noexec proc /proc || stop_now
+mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys || stop_now
+echo "SGL 83QR v1 | PID 1 started"
+if ! grep -qx 'ID=sgl' /usr/lib/os-release; then
+    echo "Unexpected operating system."
+    stop_now
+fi
+dt=/sys/firmware/devicetree/base
+# A separate QEMU-only kernel passes this flag. The Yoga command line is fixed.
+if grep -qw sgl_virt_smoke /proc/cmdline; then
+    if tr '\000' '\n' < "$dt/compatible" | grep -qx 'linux,dummy-virt'; then
+        echo "SGL-83QR: VIRT-USERSPACE-PASS"
+    else
+        echo "Unexpected virtual board."
+    fi
+    stop_now
+fi
+
+# Start the timer before probing. Do not leave clocks and regulators forced on
+# indefinitely if the built-in keyboard fails to enumerate.
+(sleep 180; stop_now) &
+echo "Space Grade Linux | Yoga 83QR | RAM test only | poweroff in 180 s"
+if ! tr '\000' '\n' < "$dt/compatible" | grep -qx 'lenovo,yoga-slim7x-gen11'; then
+    echo "Unexpected device tree. Stopping."
+    sleep 5
+    stop_now
+fi
+if [ -r /sys/class/dmi/id/product_name ]; then
+    if ! grep -qx 83QR /sys/class/dmi/id/product_name; then
+        echo "System product does not match 83QR. Stopping."
+        sleep 5
+        stop_now
+    fi
+    echo "SMBIOS product matches 83QR."
+else
+    echo "SMBIOS product unavailable. Only the supplied device tree has been identified."
+fi
+for disk in /sys/block/nvme* /sys/block/sd* /sys/block/mmcblk*; do
+    if [ -e "$disk" ]; then
+        echo "Unexpected storage driver present. Stopping."
+        stop_now
+    fi
+done
+echo "No NVMe, SCSI or MMC block device detected."
+show_devices() {
+    echo "Kernel $(uname -r)  |  $(uname -m)"
+    for file in /sys/class/graphics/fb*/name /sys/class/input/input*/name; do
+        if [ -r "$file" ]; then echo "$file  $(cat "$file")"; fi
+    done
+    echo "Thermal readings in millidegrees Celsius (if available)"
+    for file in /sys/class/thermal/thermal_zone*/temp; do
+        if [ -r "$file" ]; then echo "$(cat "${file%/*}/type")  $(cat "$file")"; fi
+    done
+}
+sleep 3
+show_devices
+while :; do
+    echo "Type a command and press Enter.  k = keyboard check   d = devices   p = power off"
+    if ! IFS= read -r answer; then sleep 5; continue; fi
+    case "$answer" in
+        k) echo "Keyboard input received." ;;
+        d) show_devices ;;
+        p) stop_now ;;
+        *) echo "Unrecognized command." ;;
+    esac
+done

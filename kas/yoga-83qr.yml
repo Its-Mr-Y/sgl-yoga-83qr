@@ -1,0 +1,38 @@
+# Run from a Git checkout of this project. scripts/sgl fetch and check
+# must first verify the pinned SGL checkout under KAS_WORK_DIR/layers.
+header:
+  version: 14
+  includes:
+    - repo: sgl
+      file: kas/yocto/scarthgap.yml
+    - repo: sgl
+      file: kas/sgl/clang.yml
+
+machine: yoga-83qr
+distro: sgl
+target:
+  - sgl-yoga-initramfs
+
+repos:
+  sgl:
+    branch: null
+    path: layers/meta-sgl
+    layers:
+      meta-sgl-core:
+  yoga:
+    branch: null
+    layers:
+      meta-sgl-lenovo-glymur:
+  # The upstream Scarthgap include pins OE-Core, BitBake and meta-oe.
+  # Pin its two clang layers as well, retaining upstream URLs and paths.
+  clang:
+    commit: "cc29beb210ab94eacc53bbd67e287e4e33ede342"
+  clang-revival:
+    commit: "62d9e4c9233d4cc2c03e429b078966e25c0b5030"
+
+local_conf_header:
+  yoga: |
+    # Retain the upstream layout without the QEMU development login policy.
+    DISTRO_FEATURES += "usrmerge"
+    INHERIT += "rm_work"
+    EXTRA_IMAGE_FEATURES = ""
