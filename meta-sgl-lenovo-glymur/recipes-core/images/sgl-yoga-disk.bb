@@ -1,5 +1,5 @@
 # A writable root filesystem only. The installer provides the kernel, DTB
-# and loader separately and selects this root by partition UUID at boot.
+# and loader separately. The boot initramfs verifies the GPT name and root marker.
 IMAGE_FSTYPES = "ext4"
 IMAGE_NAME_SUFFIX = ""
 IMAGE_FEATURES = ""

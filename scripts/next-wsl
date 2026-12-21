@@ -21,8 +21,18 @@ esac
 [[ $EUID != 0 && $(uname -m) == aarch64 && -d $SGL_WORK_DIR/out/v12 &&
    $(findmnt -n -o FSTYPE -T "$SGL_WORK_DIR") == ext4 ]] ||
     { echo "Use the original ARM64 Linux user with a completed v1.2 build."; exit 1; }
+if [[ $stage == installer ]]; then
+    # One installer may queue behind an existing desktop compilation. Lock
+    # before reading the manifest so the checkout always matches the recorded commit.
+    exec 8>"$SGL_WORK_DIR/installer.lock"
+    flock -n 8 || { echo "An installer is already running or queued."; exit 1; }
+fi
 exec 9>"$SGL_WORK_DIR/wsl.lock"
-flock -n 9 || { echo "Another build is active."; exit 1; }
+if ! flock -n 9; then
+    [[ $stage == installer ]] || { echo "Another build is active."; exit 1; }
+    echo "Installer queued. Waiting for the current build to finish."
+    flock -w 14400 9 || { echo "Wait for build lock expired."; exit 1; }
+fi
 mkdir -p "$dest"
 if [[ -s $dest/next-build.log ]]; then
     cp -- "$dest/next-build.log" "$dest/next-build-$(date -u +%Y%m%dT%H%M%SZ).log"

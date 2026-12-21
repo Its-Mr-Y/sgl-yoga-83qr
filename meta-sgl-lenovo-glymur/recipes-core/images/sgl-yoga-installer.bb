@@ -19,9 +19,10 @@ python sgl_yoga_installer_check() {
     import stat
 
     root = d.getVar("IMAGE_ROOTFS")
-    tools = {"usr/bin": ("lsblk", "findmnt", "mount", "umount", "dd", "sha256sum"),
+    tools = {"usr/bin": ("lsblk", "findmnt", "mount", "umount", "dd", "sha256sum",
+                         "cmp", "readlink", "stat", "ln"),
              "usr/sbin": ("chroot", "sfdisk", "blkid", "blockdev", "mkfs.vfat",
-                          "e2fsck", "resize2fs")}
+                          "e2fsck", "resize2fs", "switch_root")}
     for directory, commands in tools.items():
         for command in commands:
             path = oe.path.realpath(os.path.join(root, directory, command), root)

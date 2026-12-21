@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 IMAGES = ROOT / "meta-sgl-lenovo-glymur/recipes-core/images"
 DISK = (IMAGES / "sgl-yoga-disk.bb").read_text()
 INSTALLER = (IMAGES / "sgl-yoga-installer.bb").read_text()
+DESKTOP = (IMAGES / "sgl-yoga-desktop.bb").read_text()
 
 
 def run_hook(recipe, root, features=""):
@@ -21,7 +22,7 @@ def run_hook(recipe, root, features=""):
     name, body = re.search(r"python (sgl_\w+)\(\) \{\n(.+?)\n\}", recipe, re.S).groups()
     props = dict(IMAGE_ROOTFS=str(root), IMAGE_FEATURES=features, DISTRO="sgl",
                  MACHINE="yoga-83qr", TARGET_ARCH="aarch64", INIT_MANAGER="systemd",
-                 MACHINE_FEATURES="keyboard usbhost")
+                 MACHINE_FEATURES="keyboard usbhost", DISTRO_FEATURES="x11 systemd pam")
     props["PREFERRED_PROVIDER_virtual/kernel"] = "linux-dummy"
 
     def fatal(message):
@@ -71,9 +72,11 @@ class InstallProfiles(unittest.TestCase):
     def test_missing_installer_tools(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for exe in ("lsblk", "findmnt", "mount", "umount", "dd", "sha256sum"):
+            for exe in ("lsblk", "findmnt", "mount", "umount", "dd", "sha256sum",
+                        "cmp", "readlink", "stat", "ln"):
                 fixture(root, "usr/bin/" + exe)
-            for exe in ("chroot", "sfdisk", "blkid", "blockdev", "mkfs.vfat", "e2fsck", "resize2fs"):
+            for exe in ("chroot", "sfdisk", "blkid", "blockdev", "mkfs.vfat", "e2fsck", "resize2fs",
+                        "switch_root"):
                 fixture(root, "usr/sbin/" + exe)
             # Windows doesn't expose Unix executable bits on extensionless files.
             if os.name == "posix":
@@ -89,6 +92,30 @@ class InstallProfiles(unittest.TestCase):
             for feature in ("debug-tweaks", "empty-root-password", "read-only-rootfs", "serial-autologin-root"):
                 with self.subTest(feature=feature), self.assertRaisesRegex(ValueError, "local authentication"):
                     run_hook(DISK, Path(temp), feature)
+
+    @unittest.skipUnless(os.name == "posix", "needs native Unix symlinks")
+    def test_desktop_login_and_text_fallback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for exe in ("Xorg", "xfce4-session", "xfce4-terminal", "startxfce4", "xfwm4", "xfce4-panel", "bash"):
+                fixture(root, "usr/bin/" + exe)
+            for name in ("etc/pam.d/lxdm", "usr/share/xsessions/xfce.desktop", "etc/passwd", "etc/group"):
+                fixture(root, name)
+            (root / "usr/sbin").mkdir()
+            (root / "sbin").symlink_to("usr/sbin")
+            (root / "usr/sbin/init").symlink_to("../lib/systemd/systemd")
+            dm = fixture(root, "usr/lib/systemd/system/lxdm.service")
+            settings = fixture(root, "etc/lxdm/lxdm.conf", "[base]\nautologin=root\nskip_password=1\n")
+            template = fixture(root, "usr/lib/systemd/system/getty@.service")
+            wants = root / "etc/systemd/system/getty.target.wants"
+            wants.mkdir(parents=True)
+            tty1 = wants / "getty@tty1.service"
+            tty1.symlink_to(os.path.relpath(template, wants))
+            run_hook(DESKTOP, root)
+            self.assertFalse(tty1.is_symlink())
+            self.assertTrue((wants / "getty@tty2.service").samefile(template))
+            self.assertTrue((wants.parent / "display-manager.service").samefile(dm))
+            self.assertEqual(settings.read_text(), "[base]\nsession=/usr/bin/startxfce4\n")
 
     @unittest.skipUnless(os.name == "posix", "needs native Unix symlinks")
     def test_writable_root_and_locked_login(self):

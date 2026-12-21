@@ -53,4 +53,16 @@ python sgl_yoga_desktop_prepare() {
         unit.symlink_to("../../../usr/lib/systemd/system/lxdm.service")
     if resolve("etc/systemd/system/display-manager.service") != resolve("usr/lib/systemd/system/lxdm.service"):
         bb.fatal("Wrong display manager")
+    # LXDM declares Conflicts=getty@tty1.service. Keep one fallback login on tty2.
+    wants = unit.parent / "getty.target.wants"
+    console = wants / "getty@tty1.service"
+    fallback = wants / "getty@tty2.service"
+    template = resolve("usr/lib/systemd/system/getty@.service")
+    if not console.is_symlink() or resolve(str(console.relative_to(root))) != template:
+        bb.fatal("Unexpected tty1 login service")
+    if not os.path.lexists(fallback):
+        fallback.symlink_to(os.path.relpath(template, wants))
+    if not fallback.is_symlink() or resolve(str(fallback.relative_to(root))) != template:
+        bb.fatal("Unexpected tty2 login service")
+    console.unlink()
 }
