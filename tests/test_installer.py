@@ -88,14 +88,18 @@ class InertFixtures(unittest.TestCase):
             for key, value in {"size": "67108864", "queue/logical_block_size": "512",
                                "removable": "0", "dev": "1:0", "diskseq": "4"}.items():
                 (disk / key).write_text(value + "\n")
-            code = ('sys="$1"\nmode=yoga\nrootbytes=1048576\nfsblock=1024\n'
-                    'readlink() { echo "/sys/devices/1b40000.pcie/pci0005:00/0005:01:00.0/nvme/nvme0/nvme0n1"; }\n'
+            # Pass the simulated sysfs path as an argument. Changing the device
+            # under test must never also change the selection rule.
+            path = "/sys/devices/1b40000.pcie/pci0005:00/0005:01:00.0/nvme/nvme0/nvme0n1"
+            code = ('sys="$1"\nmockpath="$2"\nmode=yoga\nrootbytes=1048576\nfsblock=1024\n'
+                    'readlink() { echo "$mockpath"; }\n'
                     'match_node() { :; }\nidle() { :; }\n' + text + '\nselect_disk\n')
-            def ok(test=code):
-                return sp.run(["sh", "-c", test, "fixture", tmp], capture_output=True,
+            def ok(test=code, device=path):
+                return sp.run(["sh", "-c", test, "fixture", tmp, device], capture_output=True,
                               text=True, timeout=5).returncode == 0
             self.assertTrue(ok())
-            self.assertFalse(ok(code.replace("pci0005:00", "pci0004:00")))
+            self.assertFalse(ok(device=path.replace("pci0005:00", "pci0004:00")))
+            self.assertFalse(ok(device=path.replace("1b40000.pcie", "1b50000.pcie")))
             self.assertFalse(ok(code.replace("rootbytes=1048576", "rootbytes=34359738368")))
             (disk / "queue/logical_block_size").write_text("4096\n")
             self.assertFalse(ok())
