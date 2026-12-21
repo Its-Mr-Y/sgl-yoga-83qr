@@ -2,6 +2,17 @@
 
 **Experimental whole-drive replacement for the 12-core X2E-80-100 only.** The [owner's hardware trial](HARDWARE-TRIAL.md) validated the v1.2 RAM rescue console, keyboard, checksum and shutdown. It did not test PCIe, NVMe, the display manager, firmware discovery of the internal EFI partition or an installed system. This page describes the v1.3 implementation. Treat a build as unverified until its own result record and checksums are available.
 
+## December 21, 2026 build
+
+The [build report](results/v13-build.json) identifies source `4cf27341638990ddcea238410e3c6d818ee6e196`. The WSL checks passed 88 tests and skipped three requiring older media. All 6,670 Yocto tasks succeeded, with 6,646 reused during final assembly. The Linux build completed at 2:29 PM EST on the ARM64 Ubuntu 26.04 WSL host, which is outside the release's validated host list.
+
+The disposable installation and installed graphical login checks passed. Virtual firmware reached the EFI stub handoff message for ISO as optical, ISO as USB and IMG as USB. An independent Windows readback verified the 238 MiB ISO and 125 MiB raw image, EFI files, manual installer mode, and matching desktop and installed initramfs hashes. Rebuilding the ISO from the numbered raw image parts produced the same SHA-256.
+
+| File | SHA-256 |
+| --- | --- |
+| SGL-83QR-v1.3-Xfce-installer.iso | `4d721c1786ea834a4c2b97660547eb9ca1bfc0eda57171689582cf0613c5c476` |
+| SGL-83QR-v1.3-Xfce-installer.img | `d5beab20d75d29aa6232553a7fe562058872eee36289e32c051b024312668680` |
+
 ## What the installer provides
 
 The USB starts a local text menu. The installed system is an AArch64 Space Grade Linux build with systemd, LXDM, Xorg, Xfce, a terminal and the local account `yoga`. LXDM owns tty1 and a text login remains on tty2. The display uses software rendering. No autologin or preset login password is configured. The operator sets both the desktop and administrator passwords locally.

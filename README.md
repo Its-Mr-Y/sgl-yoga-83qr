@@ -4,11 +4,15 @@
 
 This independent port targets a Windows-free native UEFI installation of Space Grade Linux with a graphical workstation and eventually Space ROS. The v1 through v1.2 diagnostic images only run in RAM. Their kernels exclude PCI and NVMe.
 
-## Installer development
+## v1.3 Xfce installer built on 2026-12-21
+
+The [v1.3 results and checksums](docs/results/v13-build.json) record an installation on a disposable ARM64 virtual disk, an installed system boot to the LXDM greeter, and separate optical and USB firmware checks. See the [installer guide](docs/INSTALLER.md) for the scope of each test and recovery requirements. The tested ISO is 238 MiB.
 
 **[v1.3 Xfce installer](docs/INSTALLER.md) is experimental.** This is a separate build with PCIe and NVMe. Its text menu offers a whole-drive installation of a graphical SGL system. Confirmation erases Windows, the WSL build environment, data and recovery partitions. The earlier hardware observation covers rescue only. The internal disk, graphical session and recovery path still need hardware validation.
 
-The [installer preview](docs/INSTALLER-PREVIEW.md) built a rescue environment and an SGL ext4 base. On December 21, 2026, ARM64 virtual firmware found the bootloader on a simulated GPT disk and Linux reached systemd's multi-user target with the root partition mounted read-only. A separate diskless VM reached the same target using the ext4 bytes extracted from the combined ISO. The hardware menu can verify the payload but cannot start that VM-only path or install the system. The [original run](docs/results/installer-preview.json) recorded a mismatch with a local v1.2 rebuild. The [follow-up](docs/results/installer-review.json) verified both published originals and passed all four checks. Keep virtual disks and VM kernels off the Yoga.
+## Prior v1.2 rescue preview
+
+The [installer preview](docs/INSTALLER-PREVIEW.md) built a rescue environment and an SGL ext4 base. On December 21, 2026, ARM64 virtual firmware found the bootloader on a simulated GPT disk and Linux reached systemd's multi-user target with the root partition mounted read-only. A separate diskless VM reached the same target using the ext4 bytes extracted from the combined ISO. The v1.2 hardware menu can verify the payload but cannot start that VM-only path or install the system. The [original run](docs/results/installer-preview.json) recorded a mismatch with a local v1.2 rebuild. The [follow-up](docs/results/installer-review.json) verified both published originals and passed all four checks. Keep virtual disks and VM kernels off the Yoga.
 
 ## First v1 build completed on 2026-12-21
 

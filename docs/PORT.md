@@ -18,7 +18,11 @@ The DT asks for the following under `qcom/glymur/LENOVO/83QR/`:
 
 Windows on this 83QR contains all four names in the Qualcomm Driver Store packages. The INF files refer to them and each file was readable for SHA-256 hashing. Linux compatibility and redistribution rights are unverified. The v1 build omits the firmware and disables remote processors. Keep any device firmware private and outside Git; verify license, source, hardware applicability and checksums before use. Missing firmware may affect audio, DSP and power/peripheral services. The PowerShell helper is optional historical source only, not tested on Windows. Never substitute another model's binaries. Do not upload keys, serials or unsanitized hardware logs.
 
-## Work remaining, in order
+## Current hardware status
+
+The [v1.2 rescue trial](HARDWARE-TRIAL.md) reached an interactive console on this machine. The [v1.3 installer](INSTALLER.md) now includes an Xfce desktop, PCIe5 and NVMe, with a successful isolated installation and graphical login check. First confirm read-only SSD identification and safe cancellation on the physical machine. Preserve Windows and the current builder until independent recovery, backups and a separate decision on erasure. The installed desktop and internal UEFI boot are still untested on hardware.
+
+## Original roadmap and longer-term goals
 
 1. Boot and test upstream SGL base in isolated QEMU; record build host, effective kas configuration and exact dependency revisions. Test Space ROS core separately. Base SGL is `core-image-minimal`, not a desktop.
 2. Build and verify the new `meta-sgl-lenovo-glymur` layer and kas machine configuration with `DISTRO = sgl`. See [the v1 test plan](V1.md). No such upstream target was present in the pinned tree. Select a supported kernel source with the necessary Glymur enablement; v7.4 is the reference, not a production update policy. The initial stub uses an external DTB and initramfs. Storage drivers, PCIe and NVMe belong in later stages after the RAM trial. Include required firmware per license. Keep Linux modules and kernel identical in version and configuration.
