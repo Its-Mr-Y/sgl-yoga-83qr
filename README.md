@@ -4,6 +4,10 @@
 
 This independent port targets a Windows-free native UEFI installation of Space Grade Linux with a graphical workstation and eventually Space ROS. The v1 through v1.2 diagnostic images only run in RAM. Their kernels exclude PCI and NVMe.
 
+## v1.3.1 Xfce installer for an SSD detection trial
+
+The [v1.3 hardware trial](docs/HARDWARE-TRIAL.md) lost video during kernel startup. An installer menu was never observed. The [v1.3.1 test image](docs/INSTALLER.md) isolates the PCIe controller for the NVMe SSD by leaving the Wi-Fi and cellular controllers and their PHYs disabled. Only the board description and associated checksums change in the payload. [Image and payload checks](docs/results/v131-build.json) passed. This revision still needs hardware validation. **Leave Windows intact and stop at the first menu or error.**
+
 ## v1.3 Xfce installer built on 2026-12-21
 
 The [v1.3 results and checksums](docs/results/v13-build.json) record an installation on a disposable ARM64 virtual disk, an installed system boot to the LXDM greeter, and separate optical and USB firmware checks. See the [installer guide](docs/INSTALLER.md) for the scope of each test and recovery requirements. The tested ISO is 238 MiB.

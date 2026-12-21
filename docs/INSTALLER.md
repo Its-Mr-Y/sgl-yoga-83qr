@@ -2,7 +2,28 @@
 
 **Experimental whole-drive replacement for the 12-core X2E-80-100 only.** The [owner's hardware trial](HARDWARE-TRIAL.md) validated the v1.2 RAM rescue console, keyboard, checksum and shutdown. It did not test PCIe, NVMe, the display manager, firmware discovery of the internal EFI partition or an installed system. This page describes the v1.3 implementation. Treat a build as unverified until its own result record and checksums are available.
 
-## December 21, 2026 build
+## v1.3.1 SSD detection trial
+
+The first [v1.3 physical trial](HARDWARE-TRIAL.md) lost video before a menu was visible. **Do not authorize an installation on this trial.** The [v1.3.1 build record](results/v131-build.json) covers a controlled change to both the USB and installed copies of `YOGA.DTB`. PCIe4 for Wi-Fi and PCIe6 for cellular data, along with their PHYs, are disabled. PCIe5 at `1b40000`, its PHY at `1b50000`, the PCIe SMMU, the display and its power settings are preserved. The term SSD-only refers to PCIe enumeration. The installer still has the ability to erase Windows after its confirmation prompts.
+
+The EFI loader, kernel, installer program, manual confirmation mode, desktop filesystem and installed initramfs match v1.3. The builder checks every device-tree property, compares all archive entries, reads back the raw image and checks that both file views of the ISO agree. No new virtual installation, firmware emulation or physical boot is claimed. The tests on the earlier image do not validate physical storage or display operation.
+
+| File | SHA-256 |
+| --- | --- |
+| SGL-83QR-v1.3.1-Xfce-installer.iso | `8e012164778d89a8cc85bed3449167c1ad4565946ead025a2e755eed2e6cdbed` |
+| SGL-83QR-v1.3.1-Xfce-installer.img | `675147098a0c143b6245ced9e7587a6e3db511cdcc91c4ed78c698ae6cde7e83` |
+
+On the v1.3.1 archive branch, run `python3 scripts/restore-installer.py --ssd-only` for the ISO and checksum. Add `--img` for the raw image. This path reproduces the archived bytes independent of the compression library. To derive the revision from the original v1.3 IMG instead, use the following command at the source revision in the report. Choose a new output directory.
+
+```sh
+python3 scripts/ssd-only.py SGL-83QR-v1.3-Xfce-installer.img output-v131 --revision d4e84094133c224371779eb0898a1b3e5b5b381e
+```
+
+The input digest and FAT allocation are pinned. A different zlib build may produce different compressed data or fail the allocation check. Compare the result to the published hashes. The Linux build procedure below still builds the original v1.3 baseline.
+
+For an inspection, use only a spare USB drive whose contents can be overwritten. Preserve the full image. If the installer appears, photograph the model, capacity and read-only state and press P followed by Enter to power off. If the installer reports a failure, record the message and follow the visible shutdown prompt. If the screen is black, do not type into the unseen console.
+
+## Original v1.3 build on December 21, 2026
 
 The [build report](results/v13-build.json) identifies source `4cf27341638990ddcea238410e3c6d818ee6e196`. The WSL checks passed 88 tests and skipped three requiring older media. All 6,670 Yocto tasks succeeded, with 6,646 reused during final assembly. The Linux build completed at 2:29 PM EST on the ARM64 Ubuntu 26.04 WSL host, which is outside the release's validated host list.
 
