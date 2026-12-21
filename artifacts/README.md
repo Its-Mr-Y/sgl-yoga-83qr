@@ -1,0 +1,5 @@
+# 83QR ARM64 test builds
+
+Private experimental preview built from source revision 8e32e63d6fd579ff0898770ce8fe1acbeca9309d. See [the preview guide](../docs/INSTALLER-PREVIEW.md) and [check results](preview-results.json). For the combined ISO, run **python3 scripts/restore-preview.py** from the root of this branch. It reads all three numbered XZ parts and checks the result. The rescue archives each use a single XZ file. Check its SHA-256 before and after decompression against the corresponding files. The ISO contains both optical and USB boot layouts. The IMG is the corresponding raw USB layout.
+
+These are RAM-only diagnostics for the 12-core Mahua model. USB and optical checks in QEMU end at the EFI stub handoff message. The hardware kernel has no internal drive access. The rescue menu requests shutdown after 180 seconds. The combined variant carries the ext4 filesystem for verification only. No disk installation, hardware validation or flight qualification is implied. The saved results distinguish tests of previously published v1.2 media from tests of these new previews.
