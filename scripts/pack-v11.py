@@ -4,6 +4,7 @@
 from hashlib import sha256
 import mmap
 import os
+import re
 from pathlib import Path
 import runpy
 import shutil
@@ -37,7 +38,19 @@ def check_loader(data):
     raise ValueError("loader entry point outside executable sections")
 
 
-def verify(path, originals=()):
+def check_mahua(data):
+    require(b"lenovo,yoga-slim7x-gen11\0qcom,mahua\0" in data, "missing 83QR Mahua compatible")
+    # Kbuild-style DTB without a symbol table. The builder also checks paths
+    # and reserved GPIOs using fdtget before this independent readback.
+    cpus = re.findall(rb"\x00\x00\x00\x01cpu@([0-9a-f]+)\x00", data)
+    expected = sorted((c << 16) + (i << 8) for c in range(2) for i in range(6))
+    require(sorted(int(cpu, 16) for cpu in cpus) == expected, "expected two 6-core clusters")
+    require(b"cluster2\0" not in data and b"pmcx0102-d0-thermal\0" not in data
+            and b"pmh0104-i0-thermal\0" not in data and b"pmh0104-j0-thermal\0" not in data,
+            "unexpected third cluster or associated thermal zones")
+
+
+def verify(path, originals=(), mahua=False):
     require(path.is_file(), "expected a regular image file")
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as disk:
         start, count = struct.unpack_from("<II", disk, 454)
@@ -54,12 +67,20 @@ def verify(path, originals=()):
                 require(data == originals[i].read_bytes(), f"mismatch in {name}")
             if i == 0:
                 check_loader(data)
+                if mahua:
+                    require("SGL12-A".encode("utf-16le") in data, "wrong diagnostic loader")
             elif i == 1:
                 v1["check_linux"](data)
+                if mahua:
+                    require("earlycon=efifb keep_bootcon".encode("utf-16le") in data,
+                            "missing retained EFI boot console")
             elif i == 2:
                 require(data[:4] == b"\xd0\x0d\xfe\xed" and
-                        int.from_bytes(data[4:8], "big") == len(data) and
-                        b"lenovo,yoga-slim7x-gen11\0qcom,glymur\0" in data, "wrong Yoga DTB")
+                        int.from_bytes(data[4:8], "big") == len(data), "bad DTB header")
+                if mahua:
+                    check_mahua(data)
+                else:
+                    require(b"lenovo,yoga-slim7x-gen11\0qcom,glymur\0" in data, "wrong Yoga DTB")
             else:
                 v1["check_initrd"](data)
             manifest += f"{sha256(data).hexdigest()}  {name}\n"
@@ -73,7 +94,7 @@ def verify(path, originals=()):
         return digest
 
 
-def build(inputs, output):
+def build(inputs, output, mahua=False):
     sidecar = Path(str(output) + ".sha256")
     require(all(p.is_file() and p.stat().st_size for p in inputs), "missing or empty input")
     require(not any(os.path.lexists(p) for p in (output, sidecar)), "output already exists")
@@ -102,7 +123,7 @@ def build(inputs, output):
             subprocess.run(["mmd", "-i", volume, directory], check=True)
         for name, source in {**files, "SHA256.TXT": manifest}.items():
             subprocess.run(["mcopy", "-i", volume, source, "::/" + name], check=True)
-        digest = verify(image, inputs)
+        digest = verify(image, inputs, mahua)
         # Exclusive creation also protects existing devices and symlinks.
         with image.open("rb") as src, output.open("xb") as dest:
             shutil.copyfileobj(src, dest, OFFSET)
@@ -113,13 +134,16 @@ def build(inputs, output):
 
 if __name__ == "__main__":
     try:
+        mahua = sys.argv[1:2] == ["--mahua"]
+        if mahua:
+            del sys.argv[1]
         path = Path(sys.argv[-1])
         if len(sys.argv) == 3 and sys.argv[1] == "--verify":
-            checksum = verify(path)
+            checksum = verify(path, mahua=mahua)
         elif len(sys.argv) == 6 and sys.argv[1] != "--verify":
-            checksum = build([Path(p).absolute() for p in sys.argv[1:5]], path)
+            checksum = build([Path(p).absolute() for p in sys.argv[1:5]], path, mahua)
         else:
-            sys.exit("usage: pack-v11.py {BOOTAA64.EFI Image DTB sgl.cpio.gz | --verify} OUTPUT.img")
+            sys.exit("usage: pack-v11.py [--mahua] {BOOTAA64.EFI Image DTB sgl.cpio.gz | --verify} OUTPUT.img")
         print(f"{checksum}  {path.name}")
     except (OSError, ValueError, EOFError, struct.error, zlib.error, subprocess.CalledProcessError) as e:
         sys.exit(f"pack-v11: {e}")

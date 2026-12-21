@@ -25,6 +25,17 @@ def loader():
 
 
 class RawMedia(unittest.TestCase):
+    def test_mahua(self):
+        check = media["check_mahua"]
+        chip = b"lenovo,yoga-slim7x-gen11\0qcom,mahua\0"
+        cpus = [b"\0\0\0\1cpu@%x\0" % (c * 65536 + i * 256) for c in range(3) for i in range(6)]
+        good = chip + b"".join(cpus[:12])
+        check(good)
+        for bad in (chip + b"".join(cpus), good + b"pmh0104-j0-thermal\0",
+                    good.replace(b"mahua", b"glymur"), good.replace(cpus[11], cpus[10])):
+            with self.assertRaises(ValueError):
+                check(bad)
+
     def test_loader(self):
         data = loader()
         media["check_loader"](data)

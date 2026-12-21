@@ -18,9 +18,13 @@ WORK, OLD, OBJ = v1["WORK"], v1["OUT"], v1["OBJ"]
 sha, require, heading, run = (v1[k] for k in ("sha", "require", "heading", "run"))
 DTB = v1["DTS"] + ".dtb"
 PACK = ROOT / "scripts/pack-v11.py"
-IMAGE = "SGL-83QR-v1.1.img"
-EARLY = "efi=noruntime,debug earlycon=efifb ignore_loglevel printk.time=1"
-MARKS = (b"SGL11-A", b"SGL11-B", b"SGL11-C", b"Loaded initrd from command line",
+MAHUA = sys.argv[1:] == ["--mahua"]
+VERSION = "v12" if MAHUA else "v11"
+IMAGE = "SGL-83QR-v1.2.img" if MAHUA else "SGL-83QR-v1.1.img"
+EARLY = ("efi=noruntime,debug earlycon=efifb " + ("keep_bootcon " if MAHUA else "") +
+         "ignore_loglevel printk.time=1")
+TAG = b"SGL12" if MAHUA else b"SGL11"
+MARKS = (TAG+b"-A", TAG+b"-B", TAG+b"-C", b"Loaded initrd from command line",
          b"Using DTB from command line", b"Exiting boot services")
 
 
@@ -53,7 +57,7 @@ def debug_kernel(stage):
     audit()
     boot = OBJ / "arch/arm64/boot"
     require(sha(boot / "dts/qcom" / DTB) == sha(OLD / DTB), "Board DTB changed")
-    shutil.copyfile(config, stage / "v11.config")
+    shutil.copyfile(config, stage / (VERSION + ".config"))
     shutil.copyfile(boot / "Image", stage / "Image")
     return local
 
@@ -84,7 +88,8 @@ def loader(stage, usr):
     run("gcc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-ffreestanding", "-fshort-wchar",
         "-fno-stack-protector", "-fno-stack-check", "-fPIE", "-fno-strict-aliasing",
         "-fno-asynchronous-unwind-tables", "-mgeneral-regs-only", "-I", inc, "-I", inc / "aarch64",
-        "-I", inc / "protocol", "-c", ROOT / "efi/probe.c", "-o", "probe.o", cwd=stage)
+        "-I", inc / "protocol", *(["-DSGL_MAHUA"] if MAHUA else []),
+        "-c", ROOT / "efi/probe.c", "-o", "probe.o", cwd=stage)
     run("ld", "-nostdlib", "--no-undefined", "-z", "common-page-size=4096",
         "-z", "max-page-size=4096", "-z", "norelro", "-z", "nocombreloc", "-shared",
         "-Bsymbolic", "-T", script, "-L", lib, "-L", crt.parent, crt, "probe.o", "-lefi",
@@ -134,7 +139,7 @@ def firmware_test(stage, usr):
                 for marker in marks[printed:]:
                     print("Virtual EFI observed", marker)
                 printed = len(marks)
-                if printed == len(MARKS) or b"SGL11-ERR" in data or proc.poll() is not None:
+                if printed == len(MARKS) or TAG+b"-ERR" in data or proc.poll() is not None:
                     break
                 time.sleep(0.1)
         finally:
@@ -147,32 +152,46 @@ def firmware_test(stage, usr):
     data = log.read_bytes()
     print(re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data[-3000:]).decode(errors="replace"))
     seen = milestones(data)
-    require(len(seen) == len(MARKS) and b"SGL11-ERR" not in data and b"Exit boot services failed" not in data,
+    require(len(seen) == len(MARKS) and TAG+b"-ERR" not in data and b"Exit boot services failed" not in data,
             f"Virtual firmware handoff incomplete. Observed {seen}")
     return seen
 
 
 def main():
+    require(not sys.argv[1:] or MAHUA, "Expected no argument for v1.1 or --mahua for v1.2")
     require(platform.machine() == "aarch64" and os.getuid() != 0, "Use an ARM64 Linux user account")
     usr, versions = prerequisites()
-    out = OLD / "v11"
+    out = OLD / VERSION
     out.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=WORK) as tmp:
         stage = Path(tmp)
         loader(stage, usr)
         local = debug_kernel(stage)
-        inputs = [stage / "BOOTAA64.EFI", stage / "Image", OLD / DTB, OLD / "sgl.cpio.gz"]
+        board = OLD / DTB
+        pack = [sys.executable, "-B", PACK]
+        extra = []
+        if MAHUA:
+            variant = runpy.run_path(str(ROOT / "scripts/mahua.py"))
+            board = variant["build"](v1, stage)
+            extra = [board.name, board.with_suffix(".dts").name]
+            pack.append("--mahua")
+        inputs = [stage / "BOOTAA64.EFI", stage / "Image", board, OLD / "sgl.cpio.gz"]
         image = stage / IMAGE
         run(sys.executable, "-B", ROOT / "tests/test_v11.py")
-        run(sys.executable, "-B", PACK, *inputs, image)
+        run(*pack, *inputs, image)
         seen = firmware_test(stage, usr)
-        run(sys.executable, "-B", PACK, "--verify", image)
+        run(*pack, "--verify", image)
+        config = VERSION + ".config"
+        manifest = VERSION + "-build.json"
         report = dict(v1_commit=local["commit"], packages=versions, qemu_cpu="neoverse-v1",
                       qemu_usb_efi_markers=seen, hardware="untested",
-                      sha256={p.name: sha(p) for p in inputs + [image, stage / "v11.config"]})
-        (stage / "v11-build.json").write_text(json.dumps(report, indent=2) + "\n")
-        for name in (IMAGE, IMAGE + ".sha256", "v11-build.json", "BOOTAA64.EFI", "Image",
-                     "v11.config", "uefi.log"):
+                      sha256={p.name: sha(p) for p in inputs + [image, stage / config]})
+        if MAHUA:
+            report.update(board="83QR X2E-80-100", soc="qcom,mahua", cpu_clusters=[6, 6],
+                          keep_bootcon=True, generated_dts_sha256=sha(board.with_suffix(".dts")))
+        (stage / manifest).write_text(json.dumps(report, indent=2) + "\n")
+        for name in (IMAGE, IMAGE + ".sha256", manifest, "BOOTAA64.EFI", "Image",
+                     config, "uefi.log", *extra):
             (stage / name).replace(out / name)
     print("Virtual USB EFI handoff markers passed. Physical Yoga test still pending.")
 
@@ -181,4 +200,4 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, sp.CalledProcessError) as e:
-        sys.exit(f"v1.1 build stopped: {e}")
+        sys.exit(f"{VERSION} build stopped: {e}")

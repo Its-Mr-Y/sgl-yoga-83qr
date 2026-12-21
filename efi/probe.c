@@ -2,6 +2,14 @@
 #include <efi.h>
 #include <efilib.h>
 
+#ifdef SGL_MAHUA
+#define TAG L"SGL12"
+#define MODEL L"Yoga 83QR / Mahua 12-core"
+#else
+#define TAG L"SGL11"
+#define MODEL L"Yoga 83QR"
+#endif
+
 /* A band below the text stays visible even on graphics-only firmware.
  * Use the current mode. No mode switch or direct framebuffer access. */
 static void stripe(UINT8 red, UINT8 green, UINT8 blue)
@@ -28,7 +36,7 @@ static void stripe(UINT8 red, UINT8 green, UINT8 blue)
 static EFI_STATUS stop(CHAR16 *where, EFI_STATUS status)
 {
     if (ST->ConOut) {
-        Print(L"\r\nSGL11-ERR  %s\r\n", where);
+        Print(L"\r\n" TAG L"-ERR  %s\r\n", where);
         Print(L"EFI status 0x%lX (%r)\r\n", (UINT64)status, status);
         Print(L"Returning to firmware in 20 seconds.\r\n");
     }
@@ -72,7 +80,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system)
     InitializeLib(image, system);
     if (ST->ConOut) {
         ST->ConOut->ClearScreen(ST->ConOut);
-        Print(L"SGL11-A  BLUE   Yoga 83QR UEFI loader started\r\n");
+        Print(TAG L"-A  BLUE   " MODEL L" UEFI loader started\r\n");
     }
     stripe(20, 110, 255);
     BS->Stall(5000000);
@@ -102,7 +110,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system)
     if (EFI_ERROR(status))
         return stop(path, status);
     if (ST->ConOut)
-        Print(L"SGL11-B  AMBER  DTB, initramfs and kernel headers read\r\n");
+        Print(TAG L"-B  AMBER  DTB, initramfs and kernel headers read\r\n");
     stripe(255, 170, 0);
     BS->Stall(5000000);
 
@@ -118,7 +126,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system)
         return stop(L"LoadImage SGL.EFI", status);
     }
     if (ST->ConOut)
-        Print(L"SGL11-C  GREEN  SGL.EFI loaded. Starting Linux in 5 seconds.\r\n");
+        Print(TAG L"-C  GREEN  SGL.EFI loaded. Starting Linux in 5 seconds.\r\n");
     stripe(0, 220, 90);
     BS->Stall(5000000);
     status = BS->StartImage(child, &exit_size, NULL);
