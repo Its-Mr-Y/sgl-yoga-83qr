@@ -1,0 +1,155 @@
+#!/bin/sh
+# PID 1 for an already installed 83QR system. Never part of the live menu.
+[ "$$" -eq 1 ] || exit 1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+sys=/sys
+proc=/proc
+dev=/dev
+root=/newroot
+mounted=no
+
+fail() {
+    echo "SGL-83QR: DISK-FAIL $1"
+    if [ "$mounted" = yes ]; then umount "$root" 2>/dev/null || :; fi
+    poweroff -f
+    while :; do sleep 60; done
+}
+
+detect_board() {
+    dt="$sys/firmware/devicetree/base"
+    compatibles=$(tr '\000' '\n' < "$dt/compatible") || return 1
+    cmdline=$(cat "$proc/cmdline") || return 1
+    case " $cmdline " in
+        *" sgl_virt_disk "*)
+            [ "$compatibles" = linux,dummy-virt ] || return 1
+            mode=vm
+            return 0 ;;
+    esac
+    [ "$compatibles" = "$(printf 'lenovo,yoga-slim7x-gen11\nqcom,mahua')" ] || return 1
+    set -- "$dt"/cpus/cpu@*
+    [ "$#" -eq 12 ] || return 1
+    product="$sys/class/dmi/id/product_name"
+    if [ -r "$product" ]; then
+        grep -qx 83QR "$product" || return 1
+    else
+        echo "SMBIOS unavailable. Only the supplied board description was checked."
+    fi
+    mode=yoga
+}
+
+# Return 1 for incomplete enumeration, 2 for an unexpected or ambiguous device.
+select_root() {
+    case "$mode" in
+        vm) set -- "$sys"/block/vd* ;;
+        yoga) set -- "$sys"/block/nvme*n* ;;
+        *) return 2 ;;
+    esac
+    [ -d "$1" ] || return 1
+    [ "$#" -eq 1 ] || return 2
+    disk=$1
+    drive=${disk##*/}
+    case "$mode" in
+        vm) [ "$drive" = vda ] || return 2 ;;
+        yoga) echo "$drive" | grep -Eq '^nvme[0-9]+n[1-9][0-9]*$' || return 2 ;;
+    esac
+    [ "$(cat "$disk/removable")" = 0 ] && [ "$(cat "$disk/ro")" = 0 ] || return 2
+    part=
+    for node in "$sys"/class/block/*; do
+        [ -f "$node/partition" ] || continue
+        [ -r "$node/uevent" ] || return 1
+        grep -qx 'PARTNAME=SGL83QR-ROOT' "$node/uevent" || continue
+        [ -z "$part" ] || return 2
+        part=${node##*/}
+        number=$(cat "$node/partition") || return 1
+        echo "$number" | grep -Eq '^[1-9][0-9]*$' || return 2
+        case "$mode" in
+            vm) [ "$part" = "$drive$number" ] || return 2 ;;
+            yoga) [ "$part" = "${drive}p$number" ] || return 2 ;;
+        esac
+        # Check the kernel's direct parent relationship as well as the name.
+        devno=$(cat "$node/dev") || return 1
+        echo "$devno" | grep -Eq '^[0-9]+:[0-9]+$' || return 2
+        [ "$devno" = "$(cat "$disk/$part/dev")" ] && [ "$(cat "$node/ro")" = 0 ] || return 2
+    done
+    [ -n "$part" ] || return 1
+    device="$dev/$part"
+}
+
+device_matches() {
+    [ -b "$device" ] && [ ! -L "$device" ] &&
+        [ "$(stat -c '%t:%T' "$device")" = "$(printf '%x:%x' "${devno%:*}" "${devno#*:}")" ]
+}
+
+wait_for_root() {
+    seconds=0
+    while :; do
+        if select_root; then
+            if device_matches; then return 0; fi
+        elif [ "$?" -ne 1 ]; then
+            return 1
+        fi
+        [ "$seconds" -lt 30 ] || return 1
+        sleep 1 || return 1
+        seconds=$((seconds + 1))
+    done
+}
+
+mount_matches() {
+    while read -r id parent source subtree target opts rest; do
+        [ "$target" = "$root" ] || continue
+        [ "$source" = "$devno" ] && [ "$subtree" = / ] || return 1
+        case ",$opts," in *",$1,"*) ;; *) return 1 ;; esac
+        case "$rest" in *"- ext4 "*) return 0 ;; *) return 1 ;; esac
+    done < "$proc/self/mountinfo"
+    return 1
+}
+
+installed_root() {
+    # The built system uses usrmerge. Do not follow a root-supplied absolute
+    # symlink into the initramfs during the read-only identity check.
+    for directory in etc usr usr/lib usr/sbin usr/lib/systemd dev; do
+        [ -d "$root/$directory" ] && [ ! -L "$root/$directory" ] || return 1
+    done
+    for file in etc/sgl-83qr-installed usr/lib/os-release usr/lib/systemd/systemd; do
+        [ -f "$root/$file" ] && [ ! -L "$root/$file" ] || return 1
+    done
+    grep -qx 'SGL83QR-v1' "$root/etc/sgl-83qr-installed" &&
+        grep -qx 'ID=sgl' "$root/usr/lib/os-release" &&
+        [ "$(readlink "$root/sbin")" = usr/sbin ] &&
+        [ "$(readlink "$root/usr/sbin/init")" = ../lib/systemd/systemd ] &&
+        [ -x "$root/sbin/init" ]
+}
+
+root_link() {
+    if [ ! -e "$dev/root" ] && [ ! -L "$dev/root" ]; then
+        ln -s "$device" "$dev/root" || return 1
+    fi
+    [ -L "$dev/root" ] && [ "$(readlink "$dev/root")" = "$device" ]
+}
+
+# Console stays open across devtmpfs relocation.
+mount -t devtmpfs devtmpfs /dev || fail dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc -o ro,nosuid,nodev,noexec proc /proc || fail proc
+mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys || fail sysfs
+detect_board || fail board
+wait_for_root || fail selection
+mkdir -p "$root" && [ ! -L "$root" ] || fail directory
+mount -t ext4 -o ro,noload "$device" "$root" || fail read-only
+mounted=yes
+mount_matches ro && installed_root || fail identity
+umount "$root" || fail unmount
+mounted=no
+
+# A separate mount allows normal ext4 journal handling only after verification.
+original="$device:$devno"
+select_root && [ "$device:$devno" = "$original" ] && device_matches || fail changed
+root_link || fail root-link
+command -v switch_root >/dev/null || fail helper
+mount -t ext4 -o rw "$device" "$root" || fail read-write
+mounted=yes
+mount_matches rw && installed_root || fail recheck
+umount /sys && umount /proc || fail teardown
+mount -o move /dev /newroot/dev || fail move
+echo "SGL-83QR: DISK-ROOT-PASS"
+exec switch_root /newroot /sbin/init

@@ -5,6 +5,8 @@ SUMMARY = "Space Grade Linux Xfce desktop for the 12-core Yoga 83QR"
 SYSTEMD_DEFAULT_TARGET = "graphical.target"
 IMAGE_ROOTFS_SIZE = "524288"
 IMAGE_ROOTFS_EXTRA_SPACE = "65536"
+# Keep the filesystem usable with both 512-byte and 4 KiB logical sectors.
+EXTRA_IMAGECMD:ext4:append = " -b 4096"
 IMAGE_INSTALL:append = " \
     packagegroup-core-x11 packagegroup-xfce-base xfce4-appfinder \
     lxdm dbus-x11 bash adwaita-icon-theme hicolor-icon-theme liberation-fonts \
@@ -21,13 +23,19 @@ python sgl_yoga_desktop_prepare() {
         return Path(oe.path.realpath(str(root / path), str(root)))
     if not {"x11", "pam", "systemd"}.issubset(d.getVar("DISTRO_FEATURES").split()):
         bb.fatal("Use the graphical Yoga profile")
-    for name in ("Xorg", "xfce4-session", "xfce4-terminal", "startxfce4", "xfwm4", "xfce4-panel"):
+    for name in ("Xorg", "xfce4-session", "xfce4-terminal", "startxfce4", "xfwm4", "xfce4-panel", "bash"):
         if not resolve("usr/bin/" + name).is_file():
             bb.fatal("Missing graphical executable %s" % name)
     for path in ("etc/pam.d/lxdm", "usr/lib/systemd/system/lxdm.service",
                  "usr/share/xsessions/xfce.desktop"):
         if not resolve(path).is_file():
             bb.fatal("Missing login component %s" % path)
+    if (os.readlink(root / "sbin") != "usr/sbin" or
+            os.readlink(root / "usr/sbin/init") != "../lib/systemd/systemd"):
+        bb.fatal("Unexpected installed init symlink chain")
+    for name in ("passwd", "group"):
+        if any(row.startswith("yoga:") for row in resolve("etc/" + name).read_text().splitlines()):
+            bb.fatal("The local setup account name is already in use")
     settings = resolve("etc/lxdm/lxdm.conf")
     lines = settings.read_text().splitlines()
     lines = [line for line in lines if not line.strip().startswith(("session=", "autologin=", "skip_password="))]

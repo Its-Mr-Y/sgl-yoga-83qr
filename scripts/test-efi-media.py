@@ -82,7 +82,10 @@ def probe(directory, bios, device):
         with trace.open("wb") as out, sp.Popen(command(bios, device), cwd=directory,
                                              stdin=sp.DEVNULL, stdout=out) as proc:
             try:
-                deadline = time.monotonic() + 75
+                # The graphical installer also contains a full compressed desktop.
+                medium = directory / "medium.raw"
+                large = medium.is_file() and medium.stat().st_size > 128 * 1024**2
+                deadline = time.monotonic() + (360 if large else 75)
                 printed = 0
                 while time.monotonic() < deadline:
                     count = observed(trace.read_bytes())

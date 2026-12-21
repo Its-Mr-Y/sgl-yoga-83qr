@@ -1,0 +1,318 @@
+#!/bin/sh
+# SGL 83QR whole-disk installer. No command line accepts a target or consent.
+[ "$$" -eq 1 ] || exit 1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 022
+sys=/sys
+proc=/proc
+mode=unknown
+writing=no
+
+stop() {
+    sync
+    poweroff -f
+    while :; do sleep 60; done
+}
+
+fail() {
+    echo "SGL-83QR: INSTALL-FAIL $1"
+    if [ "$writing" = yes ]; then
+        echo "Installation incomplete. Keep the recovery media."
+        for path in /target/proc /target/dev /target /esp; do
+            umount "$path" 2>/dev/null || :
+        done
+    else
+        echo "Installation cancelled before disk writes."
+    fi
+    if [ "$mode" != vm ]; then
+        echo "Press Enter to power off."
+        IFS= read -r answer || sleep 10
+    fi
+    stop
+}
+
+board() {
+    dt="$sys/firmware/devicetree/base"
+    compat=$(tr '\000' '\n' < "$dt/compatible") || return 1
+    case "$mode" in
+        vm)
+            [ "$compat" = linux,dummy-virt ] &&
+                grep -Eq '(^| )sgl_virt_install( |$)' "$proc/cmdline" ;;
+        yoga)
+            [ "$compat" = "$(printf 'lenovo,yoga-slim7x-gen11\nqcom,mahua')" ] || return 1
+            set -- "$dt"/cpus/cpu@*
+            [ "$#" -eq 12 ] || return 1
+            [ -r "$sys/class/dmi/id/product_name" ] &&
+                grep -qx 83QR "$sys/class/dmi/id/product_name" || return 1 ;;
+        *) return 1 ;;
+    esac
+}
+
+match_node() {
+    # Compare the devtmpfs node to the kernel's major/minor pair.
+    [ -b "/dev/$1" ] && [ ! -L "/dev/$1" ] || return 1
+    pair=$(cat "$sys/class/block/$1/dev") || return 1
+    [ "$(stat -c '%t:%T' "/dev/$1")" = "$(printf '%x:%x' "${pair%:*}" "${pair#*:}")" ]
+}
+
+idle() {
+    for entry in "$sys/block/$drive" "$sys/block/$drive/$drive"*; do
+        [ -f "$entry/dev" ] || continue
+        number=$(cat "$entry/dev") || return 1
+        set -- "$entry"/holders/*
+        [ ! -e "$1" ] || return 1
+        while read -r mid parent dev rest; do
+            [ "$dev" != "$number" ] || return 1
+        done < "$proc/self/mountinfo"
+    done
+    if [ -r "$proc/swaps" ]; then
+        [ "$(wc -l < "$proc/swaps")" -eq 1 ] || return 1
+    fi
+}
+
+select_disk() {
+    set -- "$sys"/block/*
+    [ "$#" -eq 1 ] && [ -d "$1" ] || return 1
+    node=$1
+    drive=${node##*/}
+    [ "$(cat "$node/removable")" = 0 ] || return 1
+    blocks=$(cat "$node/size") && sector=$(cat "$node/queue/logical_block_size") &&
+        sequence=$(cat "$node/diskseq") || return 1
+    case "$sector" in 512|4096) ;; *) return 1 ;; esac
+    [ "$sector" -le "$fsblock" ] || return 1
+    [ "$((blocks * 512 - 1074790400 - 1048576))" -ge "$rootbytes" ] || return 1
+    case "$mode" in
+        yoga)
+            echo "$drive" | grep -Eq '^nvme[0-9]+n[1-9][0-9]*$' || return 1
+            [ "$blocks" -ge 67108864 ] || return 1
+            # Only the onboard PCIe5 root port routed to the SSD on this board.
+            case "$(readlink -f "$node")" in
+                */1b40000.pcie/pci0005:00/*/nvme/*/"$drive") ;;
+                *) return 1 ;;
+            esac
+            ctrl=${drive%n*}
+            [ "$(cat "$sys/class/nvme/$ctrl/transport")" = pcie ] || return 1
+            model=$(cat "$sys/class/nvme/$ctrl/model") || return 1
+            [ -n "$model" ] || return 1
+            prefix="${drive}p" ;;
+        vm)
+            [ "$drive" = vda ] && [ "$blocks" = 33554432 ] && [ "$sector" = 512 ] || return 1
+            case "$(readlink -f "$node")" in */virtio*/block/vda) ;; *) return 1 ;; esac
+            set -- "$node"/vda*
+            [ ! -e "$1" ] || return 1
+            prefix=vda ;;
+        *) return 1 ;;
+    esac
+    disk=/dev/$drive
+    match_node "$drive" && idle || return 1
+    identity="$drive/$sequence/$blocks/$sector/$(cat "$node/dev")"
+}
+
+verify_payload() {
+    (cd /payload || exit 1
+     for file in system.ext4 SGL.EFI INITRD.GZ YOGA.DTB BOOTAA64.EFI SHA256.TXT; do
+         [ -s "$file" ] && [ -f "$file" ] && [ ! -L "$file" ] || exit 1
+     done
+     sha256sum -c SHA256.TXT)
+}
+
+consent() {
+    [ "$mode" = yoga ] || return 1
+    login=yoga
+    while :; do
+        echo
+        echo "Space Grade Linux   |   Xfce   |   Yoga 83QR"
+        echo "Internal SSD  $model  $((blocks / 2097152)) GiB  $disk"
+        lsblk --bytes --output NAME,SIZE,TYPE,FSTYPE,RO "$disk" || return 1
+        echo "I  Install and erase the ENTIRE SSD, including Windows and recovery"
+        echo "P  Power off without writing. Enter refreshes this screen."
+        IFS= read -r choice || return 1
+        case "$choice" in i|I) break ;; p|P) stop; return 1 ;; esac
+    done
+    echo "This permanently deletes all partitions and files, including WSL."
+    echo "Only continue with verified backups, external recovery media and AC power."
+    echo "The first build is experimental and unencrypted. Internal boot may fail."
+    echo "Type BACKUPS READY to continue. Anything else cancels."
+    IFS= read -r reply && [ "$reply" = 'BACKUPS READY' ] || return 1
+    echo "You will create the local password for the desktop account yoga."
+    token=$(cat "$proc/sys/kernel/random/uuid") || return 1
+    token=${token%%-*}
+    [ "${#token}" -eq 8 ] || return 1
+    echo "FINAL WARNING. Erase $model on $disk and replace Windows with SGL?"
+    echo "Type exactly  ERASE $drive $token"
+    IFS= read -r reply && [ "$reply" = "ERASE $drive $token" ]
+}
+
+authorize() {
+    original=$identity
+    [ "$(blockdev --getro "$disk")" = 0 ] || return 1
+    blockdev --setro "$disk" && [ "$(blockdev --getro "$disk")" = 1 ] || return 1
+    case "$mode" in
+        yoga) consent || return 1 ;;
+        vm)
+            # Available only in the private QEMU image on a blank scratch drive.
+            blkid -p "$disk" >/dev/null 2>&1
+            [ "$?" -eq 2 ] || return 1
+            login=yoga ;;
+        *) return 1 ;;
+    esac
+    board && select_disk && [ "$identity" = "$original" ] &&
+        [ "$(blockdev --getro "$disk")" = 1 ] || return 1
+    blockdev --setrw "$disk" && [ "$(blockdev --getro "$disk")" = 0 ] || return 1
+    select_disk && [ "$identity" = "$original" ]
+}
+
+partition() {
+    echo "Creating a 1 GiB EFI system partition and the SGL root partition."
+    sfdisk --wipe always --wipe-partitions always "$disk" <<EOF || return 1
+label: gpt
+unit: sectors
+
+start=$((1048576 / sector)), size=$((1073741824 / sector)), type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="SGL83QR-ESP"
+start=$((1074790400 / sector)), type=B921B045-1DF0-41C3-AF44-4C6F280D3FAE, name="SGL83QR-ROOT"
+EOF
+    esp=${prefix}1
+    rootpart=${prefix}2
+    n=0
+    until match_node "$esp" && match_node "$rootpart"; do
+        [ "$n" -lt 15 ] || return 1
+        sleep 1
+        n=$((n+1))
+    done
+    espdev=$(cat "$node/$esp/dev") && rootdev=$(cat "$node/$rootpart/dev") || return 1
+    check_partitions
+}
+
+check_partitions() {
+    [ "$(cat "$node/diskseq")" = "$sequence" ] &&
+        [ "$(cat "$node/$esp/dev")" = "$espdev" ] && [ "$(cat "$node/$rootpart/dev")" = "$rootdev" ] &&
+        match_node "$drive" && match_node "$esp" && match_node "$rootpart" &&
+        grep -qx 'PARTNAME=SGL83QR-ESP' "$node/$esp/uevent" &&
+        [ "$(cat "$node/$esp/start")" = 2048 ] &&
+        [ "$(cat "$node/$esp/size")" = 2097152 ] &&
+        [ "$(cat "$node/$rootpart/start")" = 2099200 ] &&
+        grep -qx 'PARTNAME=SGL83QR-ROOT' "$node/$rootpart/uevent" &&
+        [ "$(blockdev --getsize64 "/dev/$rootpart")" -ge "$rootbytes" ] && idle
+}
+
+vm_graphics_check() {
+    [ "$mode" = vm ] && [ "$drive" = vda ] || return 1
+    units=/target/etc/systemd/system
+    mkdir -p "$units/graphical.target.wants" || return 1
+    cat > "$units/sgl-vm.service" <<'EOF' || return 1
+[Unit]
+Description=Virtual graphical login readiness
+[Service]
+Type=simple
+ExecStart=/bin/sh /etc/sgl-vm-check
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/ttyAMA0
+EOF
+    cat > /target/etc/sgl-vm-check <<'EOF' || return 1
+#!/bin/sh
+tries=0
+while [ "$tries" -lt 100 ]; do
+    if systemctl is-active --quiet graphical.target &&
+        systemctl is-active --quiet lxdm.service && [ -S /tmp/.X11-unix/X0 ] &&
+        grep -qsE '^(Xorg|X)$' /proc/[0-9]*/comm &&
+        grep -qs '^lxdm-greeter' /proc/[0-9]*/comm; then
+        echo "SGL-83QR: GRAPHICAL-LOGIN"
+        exit 0
+    fi
+    sleep 1
+    tries=$((tries+1))
+done
+systemctl status lxdm.service --no-pager
+tail -n 18 /var/log/Xorg.0.log
+echo "SGL-83QR: GRAPHICAL-FAIL"
+exit 1
+EOF
+    ln -s ../sgl-vm.service "$units/graphical.target.wants/sgl-vm.service"
+}
+
+configure_account() {
+    mount --bind /dev /target/dev && mount -t proc proc /target/proc || return 1
+    chroot /target /usr/sbin/useradd -m -s /bin/bash "$login" || return 1
+    if [ "$mode" = yoga ]; then
+        echo "Choose a local password for $login. Typed passwords stay hidden."
+        until chroot /target /usr/bin/passwd "$login"; do
+            echo "Password setup failed. Enter retries, P cancels."
+            IFS= read -r retry && [ -z "$retry" ] || return 1
+        done
+        echo "Choose a separate local administrator password for su."
+        until chroot /target /usr/bin/passwd root; do
+            echo "Password setup failed. Enter retries, P cancels."
+            IFS= read -r retry && [ -z "$retry" ] || return 1
+        done
+    else
+        vm_graphics_check || return 1
+    fi
+    umount /target/proc && umount /target/dev
+}
+
+install_system() {
+    target=/dev/$rootpart
+    echo "Copying and checking the desktop filesystem."
+    dd if=/payload/system.ext4 of="$target" bs=4M conv=fsync || return 1
+    digest=$(dd if="$target" bs=1024 count="$((rootbytes/1024))" | sha256sum) || return 1
+    [ "${digest%% *}" = "$rootsha" ] || return 1
+    e2fsck -fp "$target" || [ "$?" = 1 ] || return 1
+    resize2fs "$target" || return 1
+    mkdir -p /target /esp && mount -t ext4 -o rw "$target" /target || return 1
+    grep -qx 'ID=sgl' /target/usr/lib/os-release && [ -x /target/usr/bin/xfce4-session ] || return 1
+    configure_account || return 1
+    echo SGL83QR-v1 > /target/etc/sgl-83qr-installed || return 1
+    sync && umount /target && e2fsck -fn "$target" || return 1
+
+    echo "Installing the ARM64 fallback boot files."
+    check_partitions || return 1
+    mkfs.vfat -F 32 -n SGL83QR "/dev/$esp" && mount -t vfat "/dev/$esp" /esp || return 1
+    mkdir -p /esp/EFI/BOOT && cp /payload/BOOTAA64.EFI /esp/EFI/BOOT/BOOTAA64.EFI || return 1
+    cp /payload/SGL.EFI /payload/YOGA.DTB /payload/INITRD.GZ /esp/ || return 1
+    sync && umount /esp && mount -t vfat -o ro "/dev/$esp" /esp || return 1
+    for file in EFI/BOOT/BOOTAA64.EFI SGL.EFI INITRD.GZ YOGA.DTB; do
+        cmp "/payload/${file##*/}" "/esp/$file" || return 1
+    done
+    umount /esp && sync
+}
+
+main() {
+    mount -t devtmpfs devtmpfs /dev || fail dev
+    exec </dev/console >/dev/console 2>&1
+    mount -t proc -o ro,nosuid,nodev,noexec proc /proc || fail proc
+    mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys || fail sysfs
+    mode=$(cat /install-mode) || fail mode
+    board || fail board
+    echo "SGL-83QR: INSTALLER-PID1"
+    for tool in sfdisk blkid blockdev lsblk mkfs.vfat dd e2fsck resize2fs sha256sum cmp chroot; do
+        command -v "$tool" >/dev/null || fail "missing $tool"
+    done
+    echo "Checking installation files in memory."
+    verify_payload || fail payload
+    rootbytes=$(stat -c %s /payload/system.ext4) || fail size
+    fsblock=$(cat /fs-block-size) || fail filesystem
+    case "$fsblock" in 1024|2048|4096) ;; *) fail filesystem ;; esac
+    [ "$rootbytes" -gt 0 ] && [ "$((rootbytes%1024))" = 0 ] || fail size
+    digest=$(sha256sum /payload/system.ext4) || fail hash
+    rootsha=${digest%% *}
+    n=0
+    until select_disk; do
+        [ "$n" -lt 30 ] || fail "No unique, idle and supported SSD. No disk selected."
+        n=$((n+1))
+        sleep 1
+    done
+    echo "SGL-83QR: INSTALLER-READY"
+    authorize || fail "Target confirmation or disk check"
+    writing=yes
+    partition || fail partition
+    install_system || fail installation
+    echo "SGL-83QR: INSTALL-PASS"
+    if [ "$mode" = yoga ]; then
+        echo "Installation complete. Press Enter to shut down, then remove the USB."
+        IFS= read -r answer || sleep 10
+    fi
+    stop
+}
+
+main

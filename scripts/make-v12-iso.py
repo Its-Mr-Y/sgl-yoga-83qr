@@ -33,6 +33,14 @@ INFO = (
 ).encode("ascii")
 
 
+INSTALL_INFO = (
+    "Space Grade Linux | 83QR Mahua | ARM64 UEFI | Xfce installer v1.3\r\n"
+    "Whole-disk installation permanently erases Windows, WSL and recovery.\r\n"
+    "Back up all data and verify independent recovery before confirming.\r\n"
+    "Experimental, unencrypted. Boots to a confirmation menu.\r\n"
+).encode("ascii")
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -79,7 +87,7 @@ def boot_catalog():
     return cat
 
 
-def iso9660(end, extents):
+def iso9660(end, extents, installer=False):
     area = bytearray(OFFSET - 16*BLOCK)
 
     def put(lba, data):
@@ -90,7 +98,7 @@ def iso9660(end, extents):
     pvd = bytearray(BLOCK)
     pvd[:7] = b"\1CD001\1"
     pvd[8:40] = b"LINUX".ljust(32)
-    pvd[40:72] = b"SGL_83QR_V12".ljust(32)
+    pvd[40:72] = (b"SGL_INSTALL_13" if installer else b"SGL_83QR_V12").ljust(32)
     pvd[80:88] = both("I", end)
     pvd[120:132] = both("H", 1) + both("H", 1) + both("H", BLOCK)
     pvd[132:140] = both("I", len(paths("<")))
@@ -98,7 +106,8 @@ def iso9660(end, extents):
     struct.pack_into(">I", pvd, 148, 20)
     pvd[156:190] = directory_record(b"\0", 21, BLOCK, True)
     pvd[190:813] = b" " * 623
-    pvd[574:702] = b"SPACE GRADE LINUX 83QR RAM DIAGNOSTIC".ljust(128)
+    title = b"SPACE GRADE LINUX 83QR XFCE INSTALLER" if installer else b"SPACE GRADE LINUX 83QR RAM DIAGNOSTIC"
+    pvd[574:702] = title.ljust(128)
     pvd[813:847] = b"2026122100000000\0" * 2
     pvd[847:881] = b"0000000000000000\0" * 2
     pvd[881] = 1
@@ -183,24 +192,27 @@ def read_iso(disk):
     return contents
 
 
-def verify(disk, raw):
+def verify(disk, raw, installer=False):
     base, sectors = v1["find_esp"](disk)
     check(base == OFFSET and base + sectors*512 == len(raw), "wrong ESP size")
     check(disk[base:len(raw)] == raw[OFFSET:], "USB and ISO EFI volumes differ")
     files = read_iso(disk)
     read = v1["fat_reader"](disk, base, sectors)
     check(set(files) == set(PATHS) | {"BOOT.CAT", "README.TXT"}, "unexpected ISO file list")
-    check(files["BOOT.CAT"] == boot_catalog() and files["README.TXT"] == INFO, "bad metadata")
+    info = INSTALL_INFO if installer else INFO
+    check(files["BOOT.CAT"] == boot_catalog() and files["README.TXT"] == info, "bad metadata")
+    expected = b"SGL_INSTALL_13" if installer else b"SGL_83QR_V12"
+    check(disk[16*BLOCK+40:16*BLOCK+72] == expected.ljust(32), "wrong ISO volume label")
     for path in PATHS:
         check(files[path] == read(path), f"ISO/FAT mismatch in {path}")
     audit["audit"](audit["nodes"](files["YOGA.DTB"]))
     return sha(disk)
 
 
-def build(raw):
+def build(raw, installer=False):
     read = v1["fat_reader"](raw, OFFSET, (len(raw)-OFFSET)//512)
     files = {n: read(n) for n in PATHS}
-    files["README.TXT"] = INFO
+    files["README.TXT"] = INSTALL_INFO if installer else INFO
     # Put the ISO file copies after the original ESP so the raw and optical
     # boot paths share the exact tested BPB, FAT chains, offsets and bytes.
     loc = blocks(len(raw))
@@ -211,7 +223,7 @@ def build(raw):
     total = (loc + 9 + 511) // 512 * 512
     disk = bytearray(total*BLOCK)
     table(disk, len(raw), sha(raw))
-    disk[16*BLOCK:OFFSET] = iso9660(total, extents)
+    disk[16*BLOCK:OFFSET] = iso9660(total, extents, installer)
     disk[OFFSET:len(raw)] = raw[OFFSET:]
     for name, payload in files.items():
         start = extents[name][0]*BLOCK
@@ -222,6 +234,7 @@ def build(raw):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--installer", action="store_true")
     parser.add_argument("image", type=Path)
     parser.add_argument("iso", type=Path)
     args = parser.parse_args()
@@ -232,15 +245,15 @@ def main():
     check(sha(raw) == expected and len(raw) % BLOCK == 0, "input changed or unaligned")
     if not args.verify:
         check(not any(os.path.lexists(p) for p in (path, sidecar)), "output already exists")
-        disk = build(raw)
-        digest = verify(disk, raw)
+        disk = build(raw, args.installer)
+        digest = verify(disk, raw, args.installer)
         with path.open("xb") as f:
             f.write(disk)
         del disk
         with sidecar.open("x", newline="\n") as f:
             f.write(f"{digest}  {path.name}\n")
     check(path.is_file() and sidecar.is_file(), "expected image and checksum")
-    digest = verify(path.read_bytes(), raw)
+    digest = verify(path.read_bytes(), raw, args.installer)
     check(sidecar.read_text().split() == [digest, path.name], "ISO checksum mismatch")
     print(digest, path.name)
 
