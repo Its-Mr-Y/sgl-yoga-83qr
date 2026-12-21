@@ -6,7 +6,7 @@ This independent port targets a Windows-free native UEFI installation of Space G
 
 ## Installer development
 
-The [installer preview](docs/INSTALLER-PREVIEW.md) built a rescue environment and an SGL ext4 base. On December 21, 2026, ARM64 virtual firmware found the bootloader on a simulated GPT disk and Linux reached systemd's multi-user target with the root partition mounted read-only. The combined preview carries that filesystem in its rescue image. Its hardware menu can verify the payload but cannot install it. [Build results](docs/results/installer-preview.json) include a separate failure checking an earlier v1.2 rebuild. Keep virtual disks and VM kernels off the Yoga.
+The [installer preview](docs/INSTALLER-PREVIEW.md) built a rescue environment and an SGL ext4 base. On December 21, 2026, ARM64 virtual firmware found the bootloader on a simulated GPT disk and Linux reached systemd's multi-user target with the root partition mounted read-only. A separate diskless VM reached the same target using the ext4 bytes extracted from the combined ISO. The hardware menu can verify the payload but cannot start that VM-only path or install the system. The [original run](docs/results/installer-preview.json) recorded a mismatch with a local v1.2 rebuild. The [follow-up](docs/results/installer-review.json) verified both published originals and passed all four checks. Keep virtual disks and VM kernels off the Yoga.
 
 ## First v1 build completed on 2026-12-21
 

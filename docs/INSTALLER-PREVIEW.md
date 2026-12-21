@@ -35,7 +35,7 @@ The preview rescue console offers `k` keyboard, `h` hardware, `b` block inventor
 
 ## Results on December 21, 2026
 
-The [first integrated run](results/installer-preview.json) took 13 minutes on the 83QR's ARM64 WSL 2 builder using the existing BitBake cache. The host distribution warning for Ubuntu 26.04 remains. The original run passed 40 unit tests and skipped three that need Windows-side media. Later host tests of the review code passed 43 cases on Windows with five Linux-only skips.
+The [first integrated run](results/installer-preview.json) took 13 minutes on the 83QR's ARM64 WSL 2 builder using the existing BitBake cache. The host distribution warning for Ubuntu 26.04 remains. The original run passed 40 unit tests and skipped three that need Windows-side media. The [follow-up review](results/installer-review.json) finished in 88 seconds with exit code 0. Of 48 unit tests, Windows ran 43 and WSL ran 45. Each test passed on at least one host.
 
 | Check | Observed outcome |
 | --- | --- |
@@ -43,9 +43,24 @@ The [first integrated run](results/installer-preview.json) took 13 minutes on th
 | SGL system | All 2,840 build tasks succeeded, including 2,016 reused tasks. The 132 MiB ext4 filesystem passed a read-only filesystem check, the custom root check and a separate systemd multi-user boot. |
 | Installation rehearsal | Virtual UEFI discovered an ARM64 kernel in the simulated EFI partition. The VM saw both GPT partitions, mounted ext4 from partition two and reached multi-user. |
 | Combined preview | A diskless guest verified the embedded payload. Both preview variants reached all six EFI milestones as optical ISO, USB ISO and USB IMG. Windows verified each pair and checked the embedded ext4 against the VM-tested SHA-256. |
-| Original v1.2 comparison | The initial run exited 1 because the local IMG had been rebuilt and differed in disk metadata. The exact published IMG was then recovered from its XZ archive and the original pair passed Windows verification. The initial report retains that separate failure. |
+| Original v1.2 comparison | The initial run exited 1 because the local IMG had been rebuilt and differed in disk metadata. The exact published IMG was recovered from its XZ archive. Both originals passed Windows verification and all three virtual EFI paths in the follow-up review. |
+| Diskless RAM boot | The follow-up extracted the combined ISO's initramfs and checked its hash. A QEMU-only entry point verified the embedded ext4, checked the RAM disk readback and read-only mount, then handed control to systemd. The guest reached multi-user with no attached drives. |
 
 The 105 MiB combined ISO uses the same Yoga kernel, EFI loader and device tree as v1.2. Its payload is a minimal SGL base with a locked root account. Hardware boot to PID 1, input, display stability, recovery and internal storage support remain open. See the [hardware acceptance criteria](PORT.md).
+
+## What to record in a supervised hardware trial
+
+The first goal is to reach the rescue menu on the 12-core Yoga. Leave internal storage and Windows recovery intact. A phone recording of the screen can preserve the final line if the system resets. Record the elapsed time from selecting the USB entry to any restart. Do not share device serials or recovery keys.
+
+| Last visible message | What it establishes |
+| --- | --- |
+| `SGL12-A`, `B`, `C` or EFI stub output | Firmware reached the loader or EFI kernel stub. |
+| `SGL-83QR: RESCUE-PID1` | Linux executed the rescue environment. |
+| `SGL-83QR: PAYLOAD-PASS` | The rescue environment checked the embedded filesystem. |
+| `SGL-83QR: RESCUE-PREFLIGHT` | The supplied 12-core board description passed the preflight checks. |
+| `SGL-83QR: KEYBOARD-PASS` | The console received the letter `k` followed by Enter. |
+
+If the menu appears, record whether `p` followed by Enter powers the machine off. The automatic shutdown request is 180 seconds after rescue PID 1 starts. A restart inside one minute needs investigation. No installation option is enabled.
 
 ## Recover the exact preview files
 
