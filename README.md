@@ -4,6 +4,10 @@
 
 This independent port targets a Windows-free native UEFI installation of Space Grade Linux with a graphical workstation and Space ROS. These test images only run in RAM. The diagnostic kernel excludes PCI and NVMe. There is no disk installer yet.
 
+## Installer development
+
+The [installer preview](docs/INSTALLER-PREVIEW.md) adds an opt-in rescue environment, a separate SGL ext4 base, a read-only virtual boot rehearsal and an offline layout planner. The next integrated Linux build is pending. Run `bash scripts/next-wsl` on the original build host after reviewing its inputs. Keep virtual disks and kernels off the Yoga.
+
 ## First v1 build completed on 2026-12-21
 
 [Build record and checksums](docs/results/v1-build.json) for source commit `fff77ee577c5`. The 67,215,360-byte `SGL-83QR-v1.iso` is a RAM-only diagnostic. See the [v1 hardware observation](docs/V1.1.md) and [v1.1 follow-up](docs/V1.2.md).

@@ -1,0 +1,10 @@
+# Optional RAM-only preflight payload for the X2E-80-100. Use from the same
+# Linux checkout and KAS_WORK_DIR as the pinned yoga-83qr.yml build.
+# Run scripts/sgl fetch and scripts/sgl check before invoking kas.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr.yml
+
+target:
+  - sgl-yoga-rescue

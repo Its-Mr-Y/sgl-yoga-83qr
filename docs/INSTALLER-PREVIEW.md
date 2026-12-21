@@ -1,0 +1,36 @@
+# Installer development on the 12-core 83QR
+
+The [v1.2 trial](V1.2.md) and its published IMG/ISO are RAM diagnostics. The code here is the next experiment. It builds a rescue environment and an SGL ext4 payload, then attempts an installation rehearsal in a virtual machine. It has no code path that partitions a real disk. Physical NVMe, keyboard, display handoff, shutdown and independent recovery are still unverified.
+
+## Run the preview
+
+Use the original non-root ARM64 Ubuntu WSL account, v1/v1.2 build cache, kas 5.5 virtual environment and an ext4 Linux home. The cache supplies the Linux 7.4 source, successful virtual kernel configuration, Linux tools, pinned layers and v1.2 kernel and loader. Keep both uncompressed v1.2 images and their checksum files in the repository's private `work/` directory. The media check expects the exact [published hashes](results/v12-build.json). Rebuilt media can differ in FAT timestamps and disk IDs.
+
+Run `bash scripts/next-wsl` from this checkout. The launcher snapshots selected source files into a new Linux directory, takes the existing build lock, runs the tests and uses the original BitBake cache. Linux build tools may download missing sources. No supervisor rights or new WSL settings are requested. Each guest has no network or host device passthrough. The script never changes the running Windows boot configuration.
+
+| Command | Checks requested |
+| --- | --- |
+| `bash scripts/next-wsl media` | Published ISO in optical and USB modes plus the raw IMG in USB mode |
+| `bash scripts/next-wsl rescue` | Separate SGL rescue initramfs, diskless PID 1 test and virtual firmware tests on repacked rescue media |
+| `bash scripts/next-wsl system` | SGL ext4, direct kernel boot, systemd and an EFI boot of a temporary partitioned VM disk |
+| `bash scripts/next-wsl` | All three groups, then a combined in-RAM preview if the rescue and system boot stages pass |
+
+The main log is `work/next-build.log`. A private `work/preview-*/preview-results.json` reports completed and failed checks. Guest logs, system and VM kernel images stay under `~/sgl-83qr-build/out/preview-*/`. Only media that passed their own checks are copied to the matching Windows preview directory. A partial result can contain a rescue image even when the system test failed. Review the result before promoting any file. Do not publish personal logs.
+
+## What each test establishes
+
+1. The media test uses cached virtual firmware and stops at the EFI stub's exit message. It cannot establish that exit succeeded or that the Yoga peripherals work.
+2. The [rescue profile](../kas/yoga-83qr-rescue.yml) replaces v1's PID 1 in a separately built SGL initramfs. It requests shutdown after 180 seconds, rejects unexpected block devices before probing them, and emits fixed progress messages through the kernel log. On hardware it checks the Mahua-compatible tree, 12 CPU nodes and SMBIOS model if available. Those tree checks validate what was supplied to Linux. They cannot independently identify the chip.
+3. The [system profile](../kas/yoga-83qr-system.yml) builds a read-only ext4 base from SGL and OE-Core's core-image-minimal. It requires systemd and a locked root account. Boot firmware and kernel stay external. The first virtual boot requires the SGL identity, a read-only ext4 root mounted from the expected virtual device, and a real init executable. The second requires systemd to reach the multi-user target. Neither test is evidence of a desktop or successful user login.
+4. The VM-only kernel has virtio-mmio and virtio-blk. The hardware kernel retains its storage exclusions. The [rehearsal](../scripts/rehearse.py) models an empty NVMe inventory, builds primary and backup GPTs in a fresh temporary regular file, adds a FAT32 ESP and the ext4 payload, and checks the copied bytes. EDK2 must find the virtual kernel without a direct kernel argument. The serial output must show EFI startup, vda1 and vda2, ext4 on vda2, and systemd reaching multi-user. The VM sees the disk read-only. The disposable disk and virtual root command line must never be used on the Yoga.
+5. The combined preview stages a verified system image of up to 512 MiB as a regular file in the rescue initramfs. The VM must report both `PAYLOAD-PASS` and `RESCUE-USERSPACE-PASS`. This verifies a diskless path for carrying the root filesystem. The preflight does not mount the payload or install it. SHA-256 checks byte integrity only. Signing and trusted delivery remain separate engineering work.
+
+The preview rescue console offers `k` keyboard, `h` hardware, `b` block inventory, `m` mount list, `v` payload verification and `p` poweroff. The original v1.2 trial still uses `k`, `d` and `p`.
+
+## Offline planning
+
+[scripts/plan-install.py](../scripts/plan-install.py) consumes an explicit, private, regular JSON inventory file. It has no write mode. A synthetic blank disk can yield a hypothetical 1 MiB-aligned GPT layout with a 1 GiB EFI system partition, ext4 root and optional home. The 1 GiB size is a design choice for testing. A drive containing Windows, partitions, signatures or active users is ineligible. A saved inventory cannot establish real identity or emptiness. The trial kernel intentionally exposes no internal NVMe inventory.
+
+## Evidence so far
+
+On Windows, 39 tests passed and four Linux-only cases were skipped. This included rejection of occupied and ambiguous targets, GPT round trips at 512-byte and 4K sector sizes, intentional corruption, and inserting synthetic bytes into a temporary copy of the actual SGL cpio structure. No generated fixture is a release image. Static checks covered the pinned profile inputs, shell syntax, and the read-only guest command lines. The new Linux BitBake builds, virtual system boots, end-to-end GPT boot and combined media remain pending. See [hardware acceptance criteria](PORT.md) before any work involving physical storage.

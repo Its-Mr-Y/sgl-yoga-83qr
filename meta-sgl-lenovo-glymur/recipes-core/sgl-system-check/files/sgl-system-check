@@ -1,0 +1,48 @@
+#!/bin/sh
+# Only selected by the QEMU harness via init=. The installed init is unchanged.
+[ "$$" -eq 1 ] || { echo "VM PID 1 only." >&2; exit 1; }
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+virtual=no
+
+finish() {
+    if [ "$virtual" = yes ]; then
+        # Do not delegate to systemd. This script is PID 1 during the test.
+        busybox poweroff -f
+    fi
+    # The host bounds the VM runtime. Never drop into an emergency shell.
+    while :; do sleep 60; done
+}
+
+fail() {
+    echo "SGL-83QR: SYSTEM-ROOT-FAIL $1"
+    finish
+}
+
+# Require a read-only ext4 mount of the entire virtio device. The source text
+# can be /dev/root, so compare kernel major:minor numbers, not device names.
+check_root() {
+    [ "$(cat "$sys/class/block/vda/ro")" = 1 ] || return 1
+    number=$(cat "$sys/class/block/vda/dev") || return 1
+    while read -r id parent dev subtree target opts rest; do
+        [ "$target" = / ] || continue
+        [ "$subtree" = / ] && [ "$dev" = "$number" ] || return 1
+        case ",$opts," in *,ro,*) ;; *) return 1 ;; esac
+        case "$rest" in *"- ext4 "*) return 0 ;; *) return 1 ;; esac
+    done < "$proc/self/mountinfo"
+    return 1
+}
+
+sys=/sys
+proc=/proc
+mount -n -t proc -o ro,nosuid,nodev,noexec proc /proc || fail proc
+mount -n -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys || fail sysfs
+grep -qw sgl_virt_system /proc/cmdline || fail flag
+tr '\000' '\n' < /sys/firmware/devicetree/base/compatible | grep -Fxq linux,dummy-virt || fail board
+virtual=yes
+grep -Fq 'rootflags=noload' /proc/cmdline || fail journal
+check_root || fail read-only-ext4
+[ "$(uname -m)" = aarch64 ] || fail architecture
+grep -qx 'ID=sgl' /usr/lib/os-release || fail distro
+[ -x /sbin/init ] && [ -f /sbin/init ] || fail init
+echo "SGL-83QR: SYSTEM-ROOT-PASS"
+finish

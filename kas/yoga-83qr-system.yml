@@ -1,0 +1,16 @@
+# Optional SGL ext4 system payload. The external kernel and EFI loader
+# stay on separate media. Keep this build separate from rescue and USB.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr.yml
+
+target:
+  - sgl-yoga-system
+
+local_conf_header:
+  yoga_system: |
+    # OE-Core packagegroup-core-boot otherwise pulls the kernel and GRUB
+    # into an EFI machine's root. This config builds the root alone.
+    MACHINE_FEATURES:remove = "efi"
+    PACKAGECONFIG:remove:pn-systemd = "networkd resolved nss-resolve timesyncd"

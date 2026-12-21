@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Noninteractive experiments on the existing v1/v1.2 ARM64 WSL builder.
+# No system package changes, drive enumeration, firmware writes or physical media.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+src=$(cd "$(dirname "$0")/.." && pwd -P)
+dest="$src/work"
+export SGL_WORK_DIR="$HOME/sgl-83qr-build"
+export KAS_WORK_DIR="$SGL_WORK_DIR" KAS_BUILD_DIR="$SGL_WORK_DIR/build"
+export SGL_JOBS=4 SGL_BB_TASKS=2
+stage=${1:-all}
+case "$stage" in all|media|rescue|system) ;; *) echo "Use all, media, rescue or system"; exit 2;; esac
+[[ $EUID != 0 && $(uname -m) == aarch64 && -d $SGL_WORK_DIR/out/v12 &&
+   $(findmnt -n -o FSTYPE -T "$SGL_WORK_DIR") == ext4 ]] ||
+    { echo "Use the original ARM64 Linux user with a completed v1.2 build."; exit 1; }
+exec 9>"$SGL_WORK_DIR/wsl.lock"
+flock -n 9 || { echo "Another build is active."; exit 1; }
+mkdir -p "$dest"
+if [[ -s $dest/next-build.log ]]; then
+    cp -- "$dest/next-build.log" "$dest/next-build-$(date -u +%Y%m%dT%H%M%SZ).log"
+fi
+exec 3>&1 4>&2
+exec > >(tee "$dest/next-build.log") 2>&1
+logpid=$!
+trap 'rc=$?; echo "Next stage finished: exit $rc"; exec 1>&3 2>&4; wait "$logpid" || :' EXIT
+
+export LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8
+source "$SGL_WORK_DIR/venv/bin/activate"
+python3 -c 'import locale; locale.setlocale(locale.LC_ALL, "en_US.UTF-8")'
+checkout=$(mktemp -d "$HOME/sgl-next.XXXXXXXX")
+cd "$src"
+# Stage only repository inputs. Never include the Windows work directory.
+if [[ -f $dest/next.sha256 ]]; then
+    sha256sum --strict -c "$dest/next.sha256"
+    cut -c67- "$dest/next.sha256" | tar -cf - --verbatim-files-from -T - | tar -xf - -C "$checkout"
+    (cd "$checkout"; sha256sum --quiet --strict -c "$dest/next.sha256")
+    revision=$(<"$dest/NEXT_COMMIT")
+else
+    [[ -z $(git status --porcelain) ]] || { echo "Use a clean checkout."; exit 1; }
+    revision=$(git rev-parse HEAD)
+    git archive HEAD -- scripts tests kernel kas hardware/glymur-lenovo-yoga-slim7x.dts \
+        meta-sgl-lenovo-glymur docs/results | tar -xf - -C "$checkout"
+fi
+[[ $revision =~ ^[0-9a-f]{40}$ ]] || exit 1
+export SGL_SOURCE_COMMIT=$revision
+cd "$checkout"
+git init -q
+git add .
+git -c user.name='Local SGL build' -c user.email=build@localhost commit -qm "SGL $revision"
+echo "Source revision $revision"
+python3 -B -m unittest discover -s tests -v
+if [[ $stage != media ]]; then
+    bash scripts/sgl fetch
+    bash scripts/sgl check
+fi
+python3 -B -u scripts/test-next.py "$stage" "$dest"

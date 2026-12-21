@@ -1,0 +1,127 @@
+#!/bin/sh
+# RAM-only PID 1. No shell prompt, device mounts, login service or network.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+sys=/sys
+
+stop_now() {
+    echo "Requesting poweroff."
+    poweroff -f
+    echo "Poweroff returned. Waiting for manual shutdown."
+    while :; do sleep 60; done
+}
+
+# Emit fixed, non-private milestones via the retained EFI boot console too.
+marker() {
+    printf '%s\n' "$1"
+    if [ -c /dev/kmsg ]; then
+        printf '<5>%s\n' "$1" >/dev/kmsg || :
+    fi
+}
+
+has_compatible() {
+    tr '\000' '\n' < "$sys/firmware/devicetree/base/compatible" | grep -Fxq "$1"
+}
+
+check_yoga() {
+    has_compatible lenovo,yoga-slim7x-gen11 && has_compatible qcom,mahua ||
+        { echo "Wrong Yoga board or SoC description."; return 1; }
+    set -- "$sys"/firmware/devicetree/base/cpus/cpu@*
+    [ "$#" -eq 12 ] || { echo "Expected twelve CPU nodes."; return 1; }
+    product="$sys/class/dmi/id/product_name"
+    if [ -r "$product" ]; then
+        grep -qx 83QR "$product" || { echo "SMBIOS model mismatch."; return 1; }
+        echo "SMBIOS 83QR confirmed."
+    else
+        echo "SMBIOS unavailable. Board identity is unconfirmed."
+    fi
+    echo "Device tree reports Yoga 83QR, Mahua, twelve CPUs."
+}
+
+# The storage-disabled kernel must never present an installable drive here.
+# Check sysfs before lsblk could probe any block device for a filesystem.
+check_ram_only() {
+    [ -d "$sys/block" ] || { echo "No block device inventory."; return 1; }
+    for node in "$sys"/block/*; do
+        [ -e "$node" ] || continue
+        case "$node" in
+            "$sys"/block/ram[0-9]*) ;;
+            *) echo "Unexpected block device. Storage inspection withheld."; return 1 ;;
+        esac
+    done
+}
+
+inventory() {
+    check_ram_only || return 1
+    # Fixed planner schema. Exclude RAM disks and loops, omit serials and UUIDs.
+    lsblk --json --bytes --tree --exclude 1,7 \
+        --output NAME,TYPE,TRAN,SIZE,LOG-SEC,PHY-SEC,RM,HOTPLUG,RO,MOUNTPOINTS,FSTYPE,PTTYPE,PKNAME
+}
+
+check_payload() {
+    if [ ! -e /payload ]; then
+        marker "SGL-83QR: RESCUE-ONLY"
+        return 0
+    fi
+    # The optional system image arrived inside the initramfs. Never mount it
+    # or interpret commands from the checksum file.
+    if (cd /payload && [ -f system.ext4 ] && [ -f SHA256.TXT ] &&
+        actual=$(sha256sum system.ext4) && expected=$(cat SHA256.TXT) &&
+        [ "$actual" = "$expected" ]); then
+        marker "SGL-83QR: PAYLOAD-PASS"
+        return 0
+    fi
+    marker "SGL-83QR: PAYLOAD-FAIL"
+    return 1
+}
+
+hardware() {
+    echo "Kernel $(uname -r) on $(uname -m)"
+    for file in "$sys"/devices/system/cpu/online "$sys"/class/graphics/fb*/name \
+                "$sys"/class/input/input*/name "$sys"/class/power_supply/*/status \
+                "$sys"/class/power_supply/*/capacity "$sys"/class/thermal/thermal_zone*/temp; do
+        if [ -r "$file" ]; then printf '%s  %s\n' "$file" "$(cat "$file")"; fi
+    done
+    echo "Temperatures in millidegrees Celsius. Battery capacity in percent."
+}
+
+start_rescue() {
+    mount -t devtmpfs devtmpfs /dev || stop_now
+    exec </dev/console >/dev/console 2>&1
+    marker "SGL-83QR: RESCUE-PID1"
+    (sleep 180; stop_now) &
+    mount -t proc -o ro,nosuid,nodev,noexec proc /proc || stop_now
+    mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys || stop_now
+    grep -qx 'ID=sgl' /usr/lib/os-release || stop_now
+    check_ram_only || stop_now
+    check_payload || stop_now
+
+    if grep -qw sgl_virt_smoke /proc/cmdline; then
+        has_compatible linux,dummy-virt || stop_now
+        inventory || stop_now
+        findmnt --kernel --noheadings --output TARGET,FSTYPE || stop_now
+        echo "SGL-83QR: RESCUE-USERSPACE-PASS"
+        echo "SGL-83QR: VIRT-USERSPACE-PASS"
+        stop_now
+    fi
+
+    check_yoga || { sleep 5; stop_now; }
+    marker "SGL-83QR: RESCUE-PREFLIGHT"
+    echo "Space Grade Linux | Installer preflight | RAM only | shutdown at 180 seconds"
+    echo "Disk installation unavailable. No physical storage expected."
+    hardware
+    while :; do
+        echo "k keyboard   h hardware   b block inventory   m mounts   v verify payload   p power off"
+        if ! IFS= read -r choice; then sleep 5; continue; fi
+        case "$choice" in
+            k) marker "SGL-83QR: KEYBOARD-PASS" ;;
+            h) hardware ;;
+            b) inventory || stop_now ;;
+            m) findmnt --kernel --noheadings --output TARGET,FSTYPE ;;
+            v) check_payload || stop_now ;;
+            p) stop_now ;;
+            *) echo "Enter one of the listed letters." ;;
+        esac
+    done
+}
+
+start_rescue
