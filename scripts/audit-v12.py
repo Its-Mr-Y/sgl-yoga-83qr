@@ -10,7 +10,7 @@ media = runpy.run_path(str(Path(__file__).with_name("pack-v11.py")))
 require = media["require"]
 
 
-def nodes(data):
+def nodes(data, locations=None):
     """Read the flattened tree's structure tokens without a system libfdt."""
     magic, size, pos, strings, _, _, _, _, slen, nlen = struct.unpack_from(">10I", data)
     end = pos + nlen
@@ -35,7 +35,11 @@ def nodes(data):
             pos += 8
             require(stack and pos+length <= end and offset < slen, "invalid property")
             key = data[strings+offset:data.index(b"\0", strings+offset, strings+slen)].decode("ascii")
-            props["/".join(stack) or "/"][key] = data[pos:pos+length]
+            path = "/".join(stack) or "/"
+            require(key not in props[path], "duplicate DTB property")
+            if locations is not None:
+                locations[path, key] = pos
+            props[path][key] = data[pos:pos+length]
             pos = (pos + length + 3) & ~3
         elif token == 9:
             require(not stack, "unterminated nodes")

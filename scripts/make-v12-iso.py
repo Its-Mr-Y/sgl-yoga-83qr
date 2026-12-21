@@ -41,6 +41,21 @@ INSTALL_INFO = (
 ).encode("ascii")
 
 
+SSD_INFO = (
+    "Space Grade Linux | 83QR Mahua | ARM64 UEFI | Xfce installer v1.3.1\r\n"
+    "SSD-only variant. Experimental, unencrypted and untested on hardware.\r\n"
+    "WARNING: Confirming installation permanently erases the entire internal\r\n"
+    "SSD, including Windows, WSL, personal files and recovery partitions.\r\n"
+    "Back up all data and verify independent recovery before confirming.\r\n"
+).encode("ascii")
+
+METADATA = {
+    False: (b"SGL_83QR_V12", INFO),
+    True: (b"SGL_INSTALL_13", INSTALL_INFO),
+    "ssd-only": (b"SGL_INSTALL_131", SSD_INFO),
+}
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -98,7 +113,7 @@ def iso9660(end, extents, installer=False):
     pvd = bytearray(BLOCK)
     pvd[:7] = b"\1CD001\1"
     pvd[8:40] = b"LINUX".ljust(32)
-    pvd[40:72] = (b"SGL_INSTALL_13" if installer else b"SGL_83QR_V12").ljust(32)
+    pvd[40:72] = METADATA[installer][0].ljust(32)
     pvd[80:88] = both("I", end)
     pvd[120:132] = both("H", 1) + both("H", 1) + both("H", BLOCK)
     pvd[132:140] = both("I", len(paths("<")))
@@ -199,9 +214,8 @@ def verify(disk, raw, installer=False):
     files = read_iso(disk)
     read = v1["fat_reader"](disk, base, sectors)
     check(set(files) == set(PATHS) | {"BOOT.CAT", "README.TXT"}, "unexpected ISO file list")
-    info = INSTALL_INFO if installer else INFO
+    expected, info = METADATA[installer]
     check(files["BOOT.CAT"] == boot_catalog() and files["README.TXT"] == info, "bad metadata")
-    expected = b"SGL_INSTALL_13" if installer else b"SGL_83QR_V12"
     check(disk[16*BLOCK+40:16*BLOCK+72] == expected.ljust(32), "wrong ISO volume label")
     for path in PATHS:
         check(files[path] == read(path), f"ISO/FAT mismatch in {path}")
@@ -212,7 +226,7 @@ def verify(disk, raw, installer=False):
 def build(raw, installer=False):
     read = v1["fat_reader"](raw, OFFSET, (len(raw)-OFFSET)//512)
     files = {n: read(n) for n in PATHS}
-    files["README.TXT"] = INSTALL_INFO if installer else INFO
+    files["README.TXT"] = METADATA[installer][1]
     # Put the ISO file copies after the original ESP so the raw and optical
     # boot paths share the exact tested BPB, FAT chains, offsets and bytes.
     loc = blocks(len(raw))
@@ -235,9 +249,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--installer", action="store_true")
+    parser.add_argument("--ssd-only", action="store_true", help="use v1.3.1 SSD-only installer metadata")
     parser.add_argument("image", type=Path)
     parser.add_argument("iso", type=Path)
     args = parser.parse_args()
+    if args.ssd_only:
+        args.installer = "ssd-only"
     path = args.iso
     sidecar = Path(str(path)+".sha256")
     expected = media["verify"](args.image, mahua=True)

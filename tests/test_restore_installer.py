@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 
-api = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/restore-installer.py"))
+SCRIPT = str(Path(__file__).resolve().parents[1] / "scripts/restore-installer.py")
+api = runpy.run_path(SCRIPT)
 IMG, ISO = api["IMAGE"], api["OPTICAL"]
 RAW = b"0123456789abcdefgh"
 DISK = b"installer-iso:" + RAW
@@ -105,6 +106,39 @@ class Restore(unittest.TestCase):
         self.verify.return_value = sha256(DISK).hexdigest()
         self.build.return_value = DISK + b"bad"
         self.fail_restore()
+
+    def test_ssd_only(self):
+        ssd = runpy.run_path(SCRIPT, init_globals={"SSD_ONLY": True})
+        image = "SGL-83QR-v1.3.1-Xfce-installer.img"
+        optical = "SGL-83QR-v1.3.1-Xfce-installer.iso"
+        self.assertEqual((ssd["IMAGE"], ssd["OPTICAL"]), (image, optical))
+        tests = {"dtb-diff": "pass", "payload-comparison": "pass", "media-readback": "pass"}
+        doc = {"variant": "ssd-only", "tests": tests,
+               "base_img_sha256": "d5beab20d75d29aa6232553a7fe562058872eee36289e32c051b024312668680",
+               "sha256": {image: sha256(RAW).hexdigest(), optical: sha256(DISK).hexdigest()}}
+        self.report.write_text(json.dumps(doc))
+        self.fail_restore()
+        with patch.dict(ssd["restore"].__globals__, PART=8,
+                        ISO={"build": self.build, "verify": self.verify}):
+            ssd["split"](self.folder, self.source)
+            for invalid in ({"variant": "other"}, {"base_img_sha256": "0" * 64},
+                            {"tests": self.doc["tests"]}, {"tests": {**tests, "efi": "pass"}},
+                            *({"tests": {**tests, key: "fail"}} for key in tests)):
+                self.report.write_text(json.dumps({**doc, **invalid}))
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    ssd["restore"](self.folder, self.out)
+            for missing in ("variant", "base_img_sha256", "tests"):
+                self.report.write_text(json.dumps({k: v for k, v in doc.items() if k != missing}))
+                with self.subTest(missing=missing), self.assertRaises(ValueError):
+                    ssd["restore"](self.folder, self.out)
+            self.assertEqual(list(self.out.iterdir()), [self.folder])
+            self.report.write_text(json.dumps(doc))
+            for name, data in ((optical, DISK), (image, RAW)):
+                output = ssd["restore"](self.folder, self.out, name == image)
+                self.assertEqual(output.name, name)
+                self.assertEqual(output.read_bytes(), data)
+                self.build.assert_called_with(RAW, "ssd-only")
+                self.verify.assert_called_with(DISK, RAW, "ssd-only")
 
 
 if __name__ == "__main__":

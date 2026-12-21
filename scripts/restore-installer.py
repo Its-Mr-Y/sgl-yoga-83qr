@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Recreate the v1.3 Xfce installer from raw IMG parts, without accessing devices."""
+"""Recreate the v1.3 or v1.3.1 SSD-only Xfce installer from raw IMG parts."""
 import argparse
 from hashlib import sha256
 import json
@@ -13,10 +13,26 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ISO = runpy.run_path(str(HERE / "make-v12-iso.py"))
-IMAGE = "SGL-83QR-v1.3-Xfce-installer.img"
+SSD_ONLY = globals().get("SSD_ONLY", False)
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--artifacts", type=Path, default=HERE.parent / "artifacts",
+                        help="directory containing installer-results.json and raw parts")
+    parser.add_argument("--ssd-only", action="store_true", default=SSD_ONLY,
+                        help="use the v1.3.1 SSD-only image and report")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--img", action="store_true", help="restore the raw IMG instead of the ISO")
+    modes.add_argument("--split", type=Path, metavar="IMG", help="create parts from a verified IMG")
+    args = parser.parse_args()
+    SSD_ONLY = args.ssd_only
+
+BASE_IMG_SHA256 = "d5beab20d75d29aa6232553a7fe562058872eee36289e32c051b024312668680"
+INSTALLER = "ssd-only" if SSD_ONLY else True
+IMAGE = "SGL-83QR-v1.3.1-Xfce-installer.img" if SSD_ONLY else "SGL-83QR-v1.3-Xfce-installer.img"
 OPTICAL = IMAGE[:-3] + "iso"
 PART = 8 * 1024**2
-TESTS = {"vm-install-and-login": "pass", "efi": "pass"}
+TESTS = ({"dtb-diff": "pass", "payload-comparison": "pass", "media-readback": "pass"}
+         if SSD_ONLY else {"vm-install-and-login": "pass", "efi": "pass"})
 
 
 def require(ok, why):
@@ -36,7 +52,10 @@ def report(folder):
     path = folder / "installer-results.json"
     regular(path, 1024**2)
     doc = json.loads(path.read_text(encoding="utf-8"))
-    require(isinstance(doc, dict) and doc.get("tests") == TESTS, "Both installer tests must pass")
+    require(isinstance(doc, dict) and doc.get("tests") == TESTS, "Unexpected installer test results")
+    if SSD_ONLY:
+        require(doc.get("variant") == "ssd-only", "Wrong installer variant")
+        require(doc.get("base_img_sha256") == BASE_IMG_SHA256, "Wrong v1.3 base IMG checksum")
     hashes = doc.get("sha256")
     for name in (IMAGE, OPTICAL):
         require(isinstance(hashes, dict) and isinstance(hashes.get(name), str)
@@ -66,8 +85,8 @@ def join(folder):
 
 def checked_iso(raw, hashes):
     require(sha256(raw).hexdigest() == hashes[IMAGE], "IMG checksum mismatch")
-    disk = ISO["build"](raw, True)
-    require(ISO["verify"](disk, raw, True) == hashes[OPTICAL] == sha256(disk).hexdigest(),
+    disk = ISO["build"](raw, INSTALLER)
+    require(ISO["verify"](disk, raw, INSTALLER) == hashes[OPTICAL] == sha256(disk).hexdigest(),
             "ISO checksum mismatch")
     return disk
 
@@ -106,13 +125,6 @@ def restore(folder, output, img=False):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path, default=HERE.parent / "artifacts",
-                        help="directory containing installer-results.json and raw parts")
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--img", action="store_true", help="restore the raw IMG instead of the ISO")
-    modes.add_argument("--split", type=Path, metavar="IMG", help="create parts from a verified IMG")
-    args = parser.parse_args()
     try:
         if args.split:
             split(args.artifacts, args.split)

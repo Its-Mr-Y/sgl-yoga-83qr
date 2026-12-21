@@ -6,6 +6,7 @@ from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +15,29 @@ raw = ROOT / "work/SGL-83QR-v1.2.img"
 
 
 class Hybrid(unittest.TestCase):
+    def test_installer_variants(self):
+        # Exercise real GPT, catalog, ISO directories and labels with inert file bytes.
+        raw_bytes = bytes(iso["OFFSET"] + 2048)
+        with patch.dict(iso["v1"], fat_reader=lambda *_: lambda name: name.encode()), \
+             patch.dict(iso["audit"], nodes=lambda data: {}, audit=lambda props: None), \
+             redirect_stdout(io.StringIO()):
+            for mode, label, expected in ((False, b"SGL_83QR_V12", iso["INFO"]),
+                                          (True, b"SGL_INSTALL_13", iso["INSTALL_INFO"]),
+                                          ("ssd-only", b"SGL_INSTALL_131", iso["SSD_INFO"])):
+                disk = iso["build"](raw_bytes, installer=mode)
+                self.assertEqual(disk[32768+40:32768+72], label.ljust(32))
+                readme = iso["read_iso"](disk)["README.TXT"]
+                self.assertEqual(readme, expected)
+                self.assertEqual(iso["verify"](disk, raw_bytes, installer=mode), iso["sha"](disk))
+                if mode == "ssd-only":
+                    for text in (b"v1.3.1", b"SSD-only", b"WARNING", b"permanently erases"):
+                        self.assertIn(text, readme)
+                    with self.assertRaisesRegex(ValueError, "metadata"):
+                        iso["verify"](disk, raw_bytes, True)
+                    disk[32768+40:32768+72] = b"SGL_INSTALL_13".ljust(32)
+                    with self.assertRaisesRegex(ValueError, "volume label"):
+                        iso["verify"](disk, raw_bytes, mode)
+
     def test_metadata(self):
         cat = iso["boot_catalog"]()
         self.assertEqual(cat[0:2], b"\x01\xef")
