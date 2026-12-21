@@ -49,7 +49,14 @@ SSD_INFO = (
     "Back up all data and verify independent recovery before confirming.\r\n"
 ).encode("ascii")
 
+LIVE_INFO = (
+    "Space Grade Linux | 83QR Mahua | Xfce live desktop v1.4\r\n"
+    "Temporary login in RAM. No installer. Changes vanish at shutdown.\r\n"
+    "PCIe host nodes disabled in the live board description.\r\n"
+).encode("ascii")
+
 METADATA = {
+    "live": (b"SGL_XFCE_LIVE14", LIVE_INFO),
     False: (b"SGL_83QR_V12", INFO),
     True: (b"SGL_INSTALL_13", INSTALL_INFO),
     "ssd-only": (b"SGL_INSTALL_131", SSD_INFO),
@@ -122,6 +129,8 @@ def iso9660(end, extents, installer=False):
     pvd[156:190] = directory_record(b"\0", 21, BLOCK, True)
     pvd[190:813] = b" " * 623
     title = b"SPACE GRADE LINUX 83QR XFCE INSTALLER" if installer else b"SPACE GRADE LINUX 83QR RAM DIAGNOSTIC"
+    if installer == "live":
+        title = b"SPACE GRADE LINUX 83QR XFCE LIVE DESKTOP"
     pvd[574:702] = title.ljust(128)
     pvd[813:847] = b"2026122100000000\0" * 2
     pvd[847:881] = b"0000000000000000\0" * 2
@@ -248,11 +257,15 @@ def build(raw, installer=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify", action="store_true")
-    parser.add_argument("--installer", action="store_true")
-    parser.add_argument("--ssd-only", action="store_true", help="use v1.3.1 SSD-only installer metadata")
+    kind = parser.add_mutually_exclusive_group()
+    kind.add_argument("--live", action="store_true")
+    kind.add_argument("--installer", action="store_true")
+    kind.add_argument("--ssd-only", action="store_true", help="use v1.3.1 SSD-only installer metadata")
     parser.add_argument("image", type=Path)
     parser.add_argument("iso", type=Path)
     args = parser.parse_args()
+    if args.live:
+        args.installer = "live"
     if args.ssd_only:
         args.installer = "ssd-only"
     path = args.iso

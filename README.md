@@ -1,5 +1,7 @@
 # Space Grade Linux for Yoga Slim 7x Gen 11 (83QR)
 
+**[Xfce live trial in development](docs/LIVE-XFCE.md).** This branch contains unverified source for a temporary desktop. No v1.4 image has been released from this revision.
+
 **[First interactive bare-metal boot confirmed](docs/HARDWARE-TRIAL.md).** The [v1.2 Mahua](docs/V1.2.md) combined preview reached SGL rescue userspace on the 12-core X2E-80-100. The owner demonstrated keyboard input, diagnostics, payload verification and a manual shutdown. The Lenovo 83QR model covers several chips. The earlier 18-core device tree does not match this configuration.
 
 This independent port targets a Windows-free native UEFI installation of Space Grade Linux with a graphical workstation and eventually Space ROS. The v1 through v1.2 diagnostic images only run in RAM. Their kernels exclude PCI and NVMe.

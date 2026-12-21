@@ -1,0 +1,82 @@
+#!/bin/sh
+# Start a disposable SGL desktop. There is no installation path in this program.
+[ "$$" -eq 1 ] || exit 1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 022
+
+stop() {
+    poweroff -f
+    while :; do sleep 60; done
+}
+
+fail() {
+    echo "SGL-83QR: LIVE-FAIL $1"
+    echo "Press Enter to power off."
+    IFS= read -r response || sleep 15
+    stop
+}
+
+no_disks() {
+    for path in /sys/block/* /sys/class/nvme/* /sys/class/pci_bus/*; do
+        [ ! -e "$path" ] || return 1
+    done
+}
+
+board() {
+    dt=/sys/firmware/devicetree/base
+    compat=$(tr '\000' '\n' < "$dt/compatible") || return 1
+    [ "$compat" = "$(printf 'lenovo,yoga-slim7x-gen11\nqcom,mahua')" ] || return 1
+    set -- "$dt"/cpus/cpu@*
+    [ "$#" -eq 12 ] && grep -qx 83QR /sys/class/dmi/id/product_name || return 1
+    for node in pcie@1bf0000 pcie@1b40000 pcie@1c00000 pcie@1b80000 \
+                phy@1bf6000 phy@1b50000 phy@1c06000 phy@1b90000; do
+        [ "$(tr -d '\000' < "$dt/soc@0/$node/status")" = disabled ] || return 1
+    done
+}
+
+ram_root() {
+    while read -r id parent dev subtree target opts rest; do
+        [ "$target" = /newroot ] || continue
+        [ "$subtree" = / ] || return 1
+        case ",$opts," in *,rw,*) ;; *) return 1 ;; esac
+        case "$rest" in *"- tmpfs tmpfs "*) return 0 ;; *) return 1 ;; esac
+    done < /proc/self/mountinfo
+    return 1
+}
+
+mount -t devtmpfs devtmpfs /dev || fail dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc -o ro,nosuid,nodev,noexec proc /proc || fail proc
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys || fail sys
+board || fail board
+no_disks || fail storage
+# Let subsystem warnings stay in the kernel log while the console asks for input.
+param=/sys/module/printk/parameters/ignore_loglevel
+if [ -w "$param" ]; then echo N > "$param" || :; fi
+dmesg -n 3 || :
+echo "SGL-83QR: LIVE-PID1"
+echo "Space Grade Linux | Xfce live desktop | RAM only"
+echo "Starting the desktop from memory. No installer. Changes vanish at poweroff."
+mkdir /newroot || fail directory
+mount -t tmpfs -o size=4G,mode=0755 tmpfs /newroot || fail tmpfs
+ram_root && no_disks || fail isolation
+cp -a /live-root/. /newroot/ || fail copy
+(cd /newroot && sha256sum -c /live-checksums) || fail payload
+grep -qx 'ID=sgl' /newroot/usr/lib/os-release || fail distro
+[ -x /newroot/usr/bin/startxfce4 ] && [ -x /newroot/usr/lib/systemd/systemd ] || fail system
+echo "SGL-83QR: LIVE-RAM-PASS"
+echo "Press Enter to create a temporary login, or P then Enter to power off."
+IFS= read -r choice && [ -z "$choice" ] || stop
+mount --bind /dev /newroot/dev && mount -t proc proc /newroot/proc || fail chroot
+chroot /newroot /usr/sbin/useradd -m -s /bin/bash yoga || fail account
+echo "Choose a throwaway password for user yoga. Nothing appears while you type."
+until chroot /newroot /usr/bin/passwd yoga; do
+    echo "Password setup failed. Press Enter to retry, P then Enter to shut down."
+    IFS= read -r again && [ -z "$again" ] || stop
+done
+umount /newroot/proc && umount /newroot/dev || fail unmount
+ram_root && no_disks || fail recheck
+echo "SGL-83QR: LIVE-XFCE   Log in as yoga with your temporary password."
+umount /sys && umount /proc || fail teardown
+mount -o move /dev /newroot/dev || fail move
+exec switch_root /newroot /sbin/init
