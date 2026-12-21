@@ -25,6 +25,7 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(cmd.count("-drive"), 1)
             self.assertIn("file=private.raw", cmd[cmd.index("-drive")+1].split(","))
             self.assertIn("virtio-blk-device,drive=vm", cmd)
+            self.assertEqual(cmd[cmd.index("-global")+1], "virtio-mmio.force-legacy=off")
             self.assertTrue(all(device in cmd for device in vm["DEVICES"]))
             for flag, value in (("-m", "4096"), ("-cpu", "max"), ("-nic", "none"),
                                 ("-monitor", "none"), ("-display", "none")):

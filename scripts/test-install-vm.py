@@ -71,6 +71,8 @@ def command(mode, kernel, initrd, devices):
         "-accel", "tcg", "-m", "4096", "-smp", "2", "-no-user-config", "-nodefaults",
         "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none",
         "-no-reboot", "-kernel", str(kernel), "-initrd", str(initrd),
+        # The GPU and input drivers require modern virtio (VERSION_1).
+        "-global", "virtio-mmio.force-legacy=off",
         "-drive", f"if=none,id=vm,file={DISK},format=raw,readonly=off",
         "-device", "virtio-blk-device,drive=vm",
         *(part for name in devices for part in ("-device", name)),

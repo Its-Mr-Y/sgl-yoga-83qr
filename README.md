@@ -1,10 +1,12 @@
-# Space Grade Linux • Yoga Slim 7x Gen 11 (83QR)
+# Space Grade Linux for Yoga Slim 7x Gen 11 (83QR)
 
 **[First interactive bare-metal boot confirmed](docs/HARDWARE-TRIAL.md).** The [v1.2 Mahua](docs/V1.2.md) combined preview reached SGL rescue userspace on the 12-core X2E-80-100. The owner demonstrated keyboard input, diagnostics, payload verification and a manual shutdown. The Lenovo 83QR model covers several chips. The earlier 18-core device tree does not match this configuration.
 
-This independent port targets a Windows-free native UEFI installation of Space Grade Linux with a graphical workstation and Space ROS. These test images only run in RAM. The diagnostic kernel excludes PCI and NVMe. There is no disk installer yet.
+This independent port targets a Windows-free native UEFI installation of Space Grade Linux with a graphical workstation and eventually Space ROS. The v1 through v1.2 diagnostic images only run in RAM. Their kernels exclude PCI and NVMe.
 
 ## Installer development
+
+**[v1.3 Xfce installer](docs/INSTALLER.md) is experimental.** This is a separate build with PCIe and NVMe. Its text menu offers a whole-drive installation of a graphical SGL system. Confirmation erases Windows, the WSL build environment, data and recovery partitions. The earlier hardware observation covers rescue only. The internal disk, graphical session and recovery path still need hardware validation.
 
 The [installer preview](docs/INSTALLER-PREVIEW.md) built a rescue environment and an SGL ext4 base. On December 21, 2026, ARM64 virtual firmware found the bootloader on a simulated GPT disk and Linux reached systemd's multi-user target with the root partition mounted read-only. A separate diskless VM reached the same target using the ext4 bytes extracted from the combined ISO. The hardware menu can verify the payload but cannot start that VM-only path or install the system. The [original run](docs/results/installer-preview.json) recorded a mismatch with a local v1.2 rebuild. The [follow-up](docs/results/installer-review.json) verified both published originals and passed all four checks. Keep virtual disks and VM kernels off the Yoga.
 
@@ -19,7 +21,7 @@ The [installer preview](docs/INSTALLER-PREVIEW.md) built a rescue environment an
 
 ## If starting with an empty SSD
 
-An empty laptop cannot clone a repository on its own. Use another computer to prepare an external ARM64 Linux system **known to boot this board**, or use a separate Linux build host. Keep the internal SSD untouched until an SGL USB image has been built and tested. Have a separate bootable recovery USB and power supply. No disk-writing operation is provided here.
+An empty laptop cannot clone a repository on its own. Use another computer to prepare an external ARM64 Linux system **known to boot this board**, or use a separate Linux build host. Keep the internal SSD untouched until an SGL USB image has been built and tested. Have a separate bootable recovery USB and power supply.
 
 A spare drive with a Linux filesystem is recommended for the Yocto build tree. Budget several hundred GB of free space for the extended stack. The target has 32 GB RAM. The rescue and system builds succeeded in an ARM64 WSL 2 ext4 environment on the X2 laptop. Keep the build tree off FAT/exFAT and out of RAM-only live sessions. If Windows is already gone, don't reinstall it for this project. Keep private board firmware outside Git. See [the hardware notes](docs/PORT.md).
 

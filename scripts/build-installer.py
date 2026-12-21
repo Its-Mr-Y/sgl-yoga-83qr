@@ -126,6 +126,8 @@ def main():
     revision = os.environ["SGL_SOURCE_COMMIT"]
     check(re.fullmatch("[a-f0-9]{40}", revision), "Unverified source revision")
     check(shutil.disk_usage(OUT).free >= 14*1024**3, "Need 14 GiB of free Linux space")
+    check("virtio-gpu-device" in qemu["supported_devices"](),
+          "Need QEMU with virtio-gpu-device for the graphical login test")
     stage = Path(tempfile.mkdtemp(prefix="installer-", dir=OUT))
     print("Private installation rehearsal", stage.name, flush=True)
     report = dict(commit=revision, hardware="untested", tests={}, sha256={},
