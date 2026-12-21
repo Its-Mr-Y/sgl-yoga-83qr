@@ -1,0 +1,38 @@
+{
+  "commit": "4cf27341638990ddcea238410e3c6d818ee6e196",
+  "hardware": "untested",
+  "tests": {
+    "vm-install-and-login": "pass",
+    "efi": "pass"
+  },
+  "sha256": {
+    "desktop.ext4": "591362e390963b7a2002e262f0b9611dcdad5c7f6eefce9f2f06e52a243be6ac",
+    "installed.cpio.gz": "10f207efe8bea3079cd03d9619847f6084acfb69976298fe208ad22d115c6030",
+    "BOOTAA64.EFI": "2996321b1d2749a561e32b020c6efbb2e377347ab936c87c71a3f695edd70715",
+    "mahua-lenovo-yoga-slim7x.dtb": "c6f44bf653b746db4d54de632d2ad1b7596e54edc3f5f45593ba78112ad56abf",
+    "tools.cpio.gz": "9dfb94d65a0eee9a3d5d35f17018c389a6071d52d2373903440e073f14c7ec3b",
+    "installer.cpio.gz": "e6f9c88fb5fb9b88c61f5546fabe66d6a631b371cd0d7f28ec96712bd99b6d41",
+    "Image": "94d4d2fb0b7f42994ad66e7e5e9f2f66e4d4a504082288592cb08fcd763f038b",
+    "install.config": "b1fdd2f046167241a7fca24848ca9a304643d33c2f8522a201c294b92ddfa0bf",
+    "SGL-83QR-v1.3-Xfce-installer.img": "d5beab20d75d29aa6232553a7fe562058872eee36289e32c051b024312668680",
+    "SGL-83QR-v1.3-Xfce-installer.iso": "4d721c1786ea834a4c2b97660547eb9ca1bfc0eda57171689582cf0613c5c476"
+  },
+  "started_utc": "2026-12-21T19:23:19.689275+00:00",
+  "rehearsal": {
+    "sha256": {
+      "installer_initrd": "0d38ae1ccf3a6c08db48b53ecd3ee8e46ec858aa480104fbd836cac14dc04c5c",
+      "SGL.EFI": "0070147c0b7fb3f4b57d105d07fbf01b21e2a1d970df070bb5b7d265bdceb141",
+      "INITRD.GZ": "10f207efe8bea3079cd03d9619847f6084acfb69976298fe208ad22d115c6030"
+    },
+    "markers": [
+      "INSTALL-PASS",
+      "reboot: Power down",
+      "ESP-READBACK-PASS",
+      "DISK-ROOT-PASS",
+      "multi-user.target",
+      "graphical.target",
+      "GRAPHICAL-LOGIN"
+    ]
+  },
+  "finished_utc": "2026-12-21T19:29:29.081874+00:00"
+}
