@@ -115,7 +115,9 @@ def firmware_test(stage, usr):
     heading("Check the exact image through virtual USB, UEFI and Linux EFI stub")
     bios = next((usr / "share").rglob("QEMU_EFI.fd"))
     log = stage / "uefi.log"
-    command = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "max",
+    # The Ubuntu 26.04 firmware stalled before BDS with "-cpu max" (LP 2167864).
+    # This CPU model applies only to the firmware test.
+    command = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "neoverse-v1",
                "-accel", "tcg", "-m", "1536", "-smp", "2", "-nodefaults", "-display", "none",
                "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot",
                "-bios", bios, "-device", "qemu-xhci,id=xhci",
@@ -125,9 +127,14 @@ def firmware_test(stage, usr):
                                            stdout=stream, stderr=sp.STDOUT) as proc:
         try:
             deadline = time.monotonic() + 75
+            printed = 0
             while time.monotonic() < deadline:
                 data = log.read_bytes()
-                if len(milestones(data)) == len(MARKS) or b"SGL11-ERR" in data or proc.poll() is not None:
+                marks = milestones(data)
+                for marker in marks[printed:]:
+                    print("Virtual EFI observed", marker)
+                printed = len(marks)
+                if printed == len(MARKS) or b"SGL11-ERR" in data or proc.poll() is not None:
                     break
                 time.sleep(0.1)
         finally:
@@ -160,7 +167,7 @@ def main():
         run(sys.executable, "-B", PACK, *inputs, image)
         seen = firmware_test(stage, usr)
         run(sys.executable, "-B", PACK, "--verify", image)
-        report = dict(v1_commit=local["commit"], packages=versions,
+        report = dict(v1_commit=local["commit"], packages=versions, qemu_cpu="neoverse-v1",
                       qemu_usb_efi_markers=seen, hardware="untested",
                       sha256={p.name: sha(p) for p in inputs + [image, stage / "v11.config"]})
         (stage / "v11-build.json").write_text(json.dumps(report, indent=2) + "\n")
