@@ -1,0 +1,24 @@
+name: Verify SGL inputs
+on:
+  push:
+    branches: [codex/sgl-83qr-v1]
+    paths:
+      - '.github/workflows/sgl-inputs.yml'
+      - 'hardware/**'
+      - 'scripts/check.py'
+      - 'scripts/sgl'
+permissions:
+  contents: read
+jobs:
+  upstream:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m pip install --user PyYAML
+          bash scripts/sgl fetch
+          bash scripts/sgl check
+          df -h "$GITHUB_WORKSPACE"
