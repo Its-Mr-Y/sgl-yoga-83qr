@@ -6,7 +6,7 @@ This independent port targets a Windows-free native UEFI installation of Space G
 
 ## Installer development
 
-The [installer preview](docs/INSTALLER-PREVIEW.md) adds an opt-in rescue environment, a separate SGL ext4 base, a read-only virtual boot rehearsal and an offline layout planner. The next integrated Linux build is pending. Run `bash scripts/next-wsl` on the original build host after reviewing its inputs. Keep virtual disks and kernels off the Yoga.
+The [installer preview](docs/INSTALLER-PREVIEW.md) built a rescue environment and an SGL ext4 base. On December 21, 2026, ARM64 virtual firmware found the bootloader on a simulated GPT disk and Linux reached systemd's multi-user target with the root partition mounted read-only. The combined preview carries that filesystem in its rescue image. Its hardware menu can verify the payload but cannot install it. [Build results](docs/results/installer-preview.json) include a separate failure checking an earlier v1.2 rebuild. Keep virtual disks and VM kernels off the Yoga.
 
 ## First v1 build completed on 2026-12-21
 
@@ -21,7 +21,7 @@ The [installer preview](docs/INSTALLER-PREVIEW.md) adds an opt-in rescue environ
 
 An empty laptop cannot clone a repository on its own. Use another computer to prepare an external ARM64 Linux system **known to boot this board**, or use a separate Linux build host. Keep the internal SSD untouched until an SGL USB image has been built and tested. Have a separate bootable recovery USB and power supply. No disk-writing operation is provided here.
 
-A spare drive with a Linux filesystem is recommended for the Yocto build tree. Budget several hundred GB of free space for the extended stack; 32 GB RAM is available on the target. A supported x86-64 Linux build host is a good first choice; compilation on the X2 laptop itself is not verified. Don't build on FAT/exFAT or in a RAM-only live session. If Windows is already gone, don't reinstall it for this project. Keep private board firmware outside Git. See [the hardware notes](docs/PORT.md).
+A spare drive with a Linux filesystem is recommended for the Yocto build tree. Budget several hundred GB of free space for the extended stack. The target has 32 GB RAM. The rescue and system builds succeeded in an ARM64 WSL 2 ext4 environment on the X2 laptop. Keep the build tree off FAT/exFAT and out of RAM-only live sessions. If Windows is already gone, don't reinstall it for this project. Keep private board firmware outside Git. See [the hardware notes](docs/PORT.md).
 
 Clone the private repo with GitHub CLI after signing in, or copy the offline Git bundle on a USB drive:
 

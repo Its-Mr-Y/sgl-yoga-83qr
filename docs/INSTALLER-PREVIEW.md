@@ -33,6 +33,20 @@ The preview rescue console offers `k` keyboard, `h` hardware, `b` block inventor
 
 [scripts/plan-install.py](../scripts/plan-install.py) consumes an explicit, private, regular JSON inventory file. It has no write mode. A synthetic blank disk can yield a hypothetical 1 MiB-aligned GPT layout with a 1 GiB EFI system partition, ext4 root and optional home. The 1 GiB size is a design choice for testing. A drive containing Windows, partitions, signatures or active users is ineligible. A saved inventory cannot establish real identity or emptiness. The trial kernel intentionally exposes no internal NVMe inventory.
 
-## Evidence so far
+## Results on December 21, 2026
 
-On Windows, 39 tests passed and four Linux-only cases were skipped. This included rejection of occupied and ambiguous targets, GPT round trips at 512-byte and 4K sector sizes, intentional corruption, and inserting synthetic bytes into a temporary copy of the actual SGL cpio structure. No generated fixture is a release image. Static checks covered the pinned profile inputs, shell syntax, and the read-only guest command lines. The new Linux BitBake builds, virtual system boots, end-to-end GPT boot and combined media remain pending. See [hardware acceptance criteria](PORT.md) before any work involving physical storage.
+The [first integrated run](results/installer-preview.json) took 13 minutes on the 83QR's ARM64 WSL 2 builder using the existing BitBake cache. The host distribution warning for Ubuntu 26.04 remains. The original run passed 40 unit tests and skipped three that need Windows-side media. Later host tests of the review code passed 43 cases on Windows with five Linux-only skips.
+
+| Check | Observed outcome |
+| --- | --- |
+| Rescue | All 2,067 build tasks succeeded. The diskless VM reached rescue userspace. |
+| SGL system | All 2,840 build tasks succeeded, including 2,016 reused tasks. The 132 MiB ext4 filesystem passed a read-only filesystem check, the custom root check and a separate systemd multi-user boot. |
+| Installation rehearsal | Virtual UEFI discovered an ARM64 kernel in the simulated EFI partition. The VM saw both GPT partitions, mounted ext4 from partition two and reached multi-user. |
+| Combined preview | A diskless guest verified the embedded payload. Both preview variants reached all six EFI milestones as optical ISO, USB ISO and USB IMG. Windows verified each pair and checked the embedded ext4 against the VM-tested SHA-256. |
+| Original v1.2 comparison | The initial run exited 1 because the local IMG had been rebuilt and differed in disk metadata. The exact published IMG was then recovered from its XZ archive and the original pair passed Windows verification. The initial report retains that separate failure. |
+
+The 105 MiB combined ISO uses the same Yoga kernel, EFI loader and device tree as v1.2. Its payload is a minimal SGL base with a locked root account. Hardware boot to PID 1, input, display stability, recovery and internal storage support remain open. See the [hardware acceptance criteria](PORT.md).
+
+## Recover the exact preview files
+
+The [image archive](https://github.com/Its-Mr-Y/sgl-yoga-83qr/tree/images/sgl-83qr-v1.2-preview/artifacts) lives on the separate `images/sgl-83qr-v1.2-preview` branch. The combined archives each have three numbered parts. Keep the filenames intact. From a checkout of that branch, run `python3 scripts/restore-preview.py` to recover the combined ISO in the current directory. Use `python3 scripts/restore-preview.py rescue img` for the smaller rescue IMG. The script checks the joined archive, expanded image and copy on disk. It refuses to overwrite an existing file. All four formats were restored locally and compared byte for byte with the original builds.

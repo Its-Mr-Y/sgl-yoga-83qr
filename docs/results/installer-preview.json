@@ -1,0 +1,30 @@
+{
+  "commit": "8e32e63d6fd579ff0898770ce8fe1acbeca9309d",
+  "task": "all",
+  "hardware": "untested",
+  "tests": {
+    "v12-efi": "failed",
+    "vm-kernel": "pass",
+    "rescue-build": "pass",
+    "rescue-boot": "pass",
+    "rescue-efi": "pass",
+    "system-build": "pass",
+    "system-boot": "pass",
+    "systemd-multi-user": "pass",
+    "virtual-gpt-efi-to-systemd": "pass",
+    "combined-boot-and-efi": "pass"
+  },
+  "sha256": {
+    "rescue.cpio.gz": "bb3e2adbe6cbe636719f95f5d6fa6d85157b651659bc92fa98bef3020f0dcb4f",
+    "SGL-83QR-v1.2-rescue-preview.img": "fa057cf33efa7df0e823772aa9fd8303c6cd3591293bdb1c93a2985e9e845a0e",
+    "SGL-83QR-v1.2-rescue-preview.iso": "1615857d42b34a4d8298dab37386f17bec787976293af94207fd0c0f92e788af",
+    "base.ext4": "af45df44d09438f36770d9af00c67ea3ae475feaec0daec1f5b9191ae0894d6a",
+    "combined.cpio.gz": "0bde5fb273e1281c1d0fca8ee112870accae48fa2897ad3b1b4f948cce250e2f",
+    "SGL-83QR-v1.2-combined-preview.img": "08c834396b0be4c68968a71bffa9cb4399618afbaa645f8f5cc514f8f7484c9d",
+    "SGL-83QR-v1.2-combined-preview.iso": "1410569da26218b7c0f92b0c104a8cc3bd808c2c481e2e5bcb58aceca2c2345c"
+  },
+  "started_utc": "2026-12-21T17:30:50.442644+00:00",
+  "vm_kernel_sha256": "3b4c024daa7da47aee1c719268585a682b6ef686873f564df717d58b2bf73358",
+  "gpt_vm_kernel_sha256": "0a56a33ec0630c24521da29ab0106dbe8f2d60d94cba08d36aad303e5e9d5103",
+  "finished_utc": "2026-12-21T17:43:50.007412+00:00"
+}
