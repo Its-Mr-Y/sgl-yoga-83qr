@@ -1,0 +1,32 @@
+{
+  "commit": "50f14380cd01188d4c8b332006e6d5345a3c28bc",
+  "date": "2026-12-21",
+  "v1_commit": "fff77ee577c55320c7a5636c1f70da2bc069a964",
+  "packages": {
+    "gnu-efi": "4.0.0-1",
+    "qemu-efi-aarch64": "2025.11-3ubuntu7.4"
+  },
+  "qemu_cpu": "neoverse-v1",
+  "qemu_usb_efi_markers": [
+    "SGL11-A",
+    "SGL11-B",
+    "SGL11-C",
+    "Loaded initrd from command line",
+    "Using DTB from command line",
+    "Exiting boot services"
+  ],
+  "hardware": "untested",
+  "sha256": {
+    "BOOTAA64.EFI": "a8650c7101374a6f3b2f6eaa23a0fd0483ae44c47614ad1b8dd031b839d634a4",
+    "Image": "f94291a7c2b2a4b25a5ad5071b86cf7e88109a8aeeafc934fcbaba3d32e20416",
+    "glymur-lenovo-yoga-slim7x.dtb": "2344e26e0ae5a506b1b7d06d0400a301aeab61809c9d2f01bb689e1845010247",
+    "sgl.cpio.gz": "de030e250d0ea613e8efd31911c3d0554c0934be2c9f1546f5fe31cab33bd890",
+    "SGL-83QR-v1.1.img": "6efabeea50ddbf0b886db15733f2a92b56c58dd986a8166f854eefd6c39ca752",
+    "v11.config": "76bb48757876ba7818ea75b847b02b8f5db559a92a553b411214b4f8a17077e0"
+  },
+  "arm64_mtools_tests": "3 passed",
+  "windows_media_check": "pass",
+  "usb_image_bytes": 68157440,
+  "qemu_result": "Read-only USB boot through the EFI stub message before ExitBootServices. VM stopped at that marker.",
+  "v1_observation": "Black screen for about one minute, then Lenovo logo and Windows. Last execution stage and USB write mode unknown."
+}
