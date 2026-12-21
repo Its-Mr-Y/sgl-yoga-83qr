@@ -30,3 +30,28 @@ for tag, profile in [('','base'), ('spaceros-jazzy-2026.04-core-', 'core'), ('sp
     if not valid:
         sys.exit('Unexpected config: ' + top)
     print(f'{profile}: {len(docs)} YAML documents; SGL qemuarm64 config present')
+
+root = board.parents[1]
+config = yaml.safe_load((root / 'kas/yoga-83qr.yml').read_text())
+if (config['machine'], config['distro'], config['target']) != (
+        'yoga-83qr', 'sgl', ['sgl-yoga-initramfs']):
+    sys.exit('Wrong 83QR machine, distro or target')
+native = {}
+for entry in config['header']['includes']:
+    if entry['repo'] != 'sgl':
+        sys.exit('Unexpected repository for kas include')
+    include_tree(entry['file'], native)
+if 'kas/common.yml' in native:
+    sys.exit('Do not inherit the QEMU development login policy')
+repos = {}
+for data in [*native.values(), config]:
+    for name, repo in data['repos'].items():
+        repos.setdefault(name, {}).update(repo)
+for name in ('openembedded-core', 'meta-openembedded', 'bitbake', 'clang', 'clang-revival'):
+    rev = repos[name]['commit']
+    if len(rev) != 40 or set(rev) - set('0123456789abcdef'):
+        sys.exit('Missing commit pin for ' + name)
+if (repos['sgl']['path'] != 'layers/meta-sgl' or 'meta-sgl-core' not in repos['sgl']['layers']
+        or 'meta-sgl-lenovo-glymur' not in repos['yoga']['layers']):
+    sys.exit('Wrong SGL or Yoga layer')
+print('yoga-83qr: SGL initramfs profile, five external layer pins present')

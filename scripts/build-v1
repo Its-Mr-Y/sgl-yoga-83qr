@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Build the non-installing 83QR SGL test ISO. Requires a Linux filesystem."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+WORK = Path(os.environ.get("SGL_WORK_DIR", ROOT / "work")).resolve()
+OUT = WORK / "out"
+SRC = WORK / "linux-7.4"
+OBJ = WORK / "kernel-build"
+CFG = ROOT / "kernel"
+DTS = "glymur-lenovo-yoga-slim7x"
+BOARD = ROOT / "hardware" / (DTS + ".dts")
+BOARD_SHA = "daa28046e512767577e844691e6fa85e4f63e250ad36e21596f469f751a6b26c"
+LINUX_SHA = "59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6"
+JOBS = int(os.environ.get("SGL_JOBS", "4"))
+PY = sys.executable
+ISO = OUT / "SGL-83QR-v1.iso"
+
+
+def require(condition, problem):
+    if not condition:
+        raise ValueError(problem)
+
+
+def heading(message):
+    print(time.strftime("\n[%Y-%m-%d %H:%M:%S] "), message, flush=True)
+
+
+def run(*args, cwd=ROOT, **kwargs):
+    return sp.run(args, cwd=cwd, check=True, **kwargs)
+
+
+def capture(*args, cwd=ROOT):
+    return run(*args, cwd=cwd, stdout=sp.PIPE, text=True).stdout.strip()
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(2**20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def settings(text):
+    return dict(line.split("=", 1) for line in text.splitlines() if line.startswith("CONFIG_"))
+
+
+def validate_config(text, virt=False):
+    values = settings(text)
+    on = set((CFG / "required-builtins.txt").read_text().split())
+    off = set((CFG / "disabled-symbols.txt").read_text().split())
+    cmd = settings((CFG / "yoga83qr.cfg").read_text())["CONFIG_CMDLINE"]
+    if virt:
+        on.remove("CONFIG_CMDLINE_FORCE")
+        off.add("CONFIG_CMDLINE_FORCE")
+        cmd = '""'
+        on.update(("CONFIG_SERIAL_AMBA_PL011", "CONFIG_SERIAL_AMBA_PL011_CONSOLE"))
+    bad = sorted(k + "=y" for k in on if values.get(k) != "y")
+    bad.extend(sorted(k + "=n" for k in off if values.get(k, "n") != "n"))
+    if values.get("CONFIG_CMDLINE") != cmd:
+        bad.append("CONFIG_CMDLINE=" + cmd)
+    require(not bad, "Unmet kernel requirements after olddefconfig: " + ", ".join(bad))
+
+
+def source():
+    heading("Check Linux 7.4 archive and Gen 11 board source")
+    archive = WORK / "linux-7.4.tar.xz"
+    if not archive.exists():
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+            download = Path(tmp) / archive.name
+            run("curl", "-fL", "--retry", "4", "--proto", "=https", "--proto-redir", "=https",
+                "-o", download, "https://cdn.kernel.org/pub/linux/kernel/v7.x/" + archive.name)
+            require(sha(download) == LINUX_SHA, "Linux archive hash mismatch")
+            download.rename(archive)
+    require(sha(archive) == LINUX_SHA, "Unexpected cached Linux archive")
+    if not SRC.exists():
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+            run("tar", "-xJf", archive, "-C", tmp)
+            (Path(tmp) / SRC.name).rename(SRC)
+    require(sha(SRC / "arch/arm64/boot/dts/qcom" / BOARD.name) == BOARD_SHA,
+            "Linux tree does not contain the pinned 83QR device tree")
+
+
+def make(*targets):
+    cross = "aarch64-linux-gnu-" if platform.machine() == "x86_64" else ""
+    run("make", "-s", "-C", SRC, f"O={OBJ}", "ARCH=arm64", "CROSS_COMPILE=" + cross,
+        f"-j{JOBS}", *targets)
+
+
+def configure(virt=False):
+    heading("Resolve and audit " + ("virtual test" if virt else "physical 83QR") + " kernel")
+    OBJ.mkdir(exist_ok=True)
+    make("defconfig")
+    config = OBJ / ".config"
+    text = config.read_text()
+    # Never promote thousands of unwanted defconfig modules to built-ins.
+    text = re.sub(r"^(CONFIG_\w+)=m$", r"# \1 is not set", text, flags=re.M)
+    platforms = (SRC / "arch/arm64/Kconfig.platforms").read_text()
+    for arch in re.findall(r"^config (ARCH_\w+)$", platforms, re.M):
+        if arch != "ARCH_QCOM":
+            text = text.replace(f"CONFIG_{arch}=y\n", f"# CONFIG_{arch} is not set\n")
+    config.write_text(text)
+    fragment = (CFG / "yoga83qr.cfg").read_text()
+    if virt:
+        fragment = re.sub(r'^CONFIG_CMDLINE=.*$', 'CONFIG_CMDLINE=""', fragment, flags=re.M)
+        fragment = fragment.replace("CONFIG_CMDLINE_FORCE=y", "# CONFIG_CMDLINE_FORCE is not set")
+        fragment += "\nCONFIG_SERIAL_AMBA_PL011=y\nCONFIG_SERIAL_AMBA_PL011_CONSOLE=y\n"
+    (OBJ / "fragment").write_text(fragment)
+    run("bash", SRC / "scripts/kconfig/merge_config.sh", "-m", ".config", "fragment", cwd=OBJ)
+    make("olddefconfig")
+    validate_config(config.read_text(), virt)
+    shutil.copyfile(config, OUT / ("virt.config" if virt else "yoga.config"))
+
+
+def userspace():
+    heading("Fetch and validate the official meta-sgl revision")
+    run("bash", "scripts/sgl", "fetch")
+    run("bash", "scripts/sgl", "check")
+    heading("Build SGL userspace with kas and BitBake")
+    config = ROOT / "kas/yoga-83qr.yml"
+    run("kas", "build", config)
+    found = list((WORK / "build").glob(
+        "tmp*/deploy/images/yoga-83qr/sgl-yoga-initramfs-yoga-83qr.cpio.gz"))
+    require(len(found) == 1, f"Expected a single SGL initramfs, found {found}")
+    rd = OUT / "sgl.cpio.gz"
+    shutil.copyfile(found[0], rd)
+    run("gzip", "-t", rd)
+    return rd
+
+
+def smoke(rd):
+    heading("Isolated virtual boot of the exact SGL initramfs, no disks or network")
+    # Same Linux tree. Serial console and QEMU's own generated DT, no Yoga DT.
+    make("Image")
+    validate_config((OBJ / ".config").read_text(), True)
+    log = OUT / "virt.log"
+    with log.open("wb") as stream:
+        run("qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "max",
+            "-accel", "tcg", "-m", "1536", "-smp", "2", "-nodefaults", "-display", "none",
+            "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot",
+            "-kernel", OBJ / "arch/arm64/boot/Image", "-initrd", rd,
+            "-append", "console=ttyAMA0 rdinit=/init panic=-1 sgl_virt_smoke",
+            stdout=stream, stderr=sp.STDOUT, timeout=240)
+    output = log.read_bytes()
+    require(b"SGL-83QR: VIRT-USERSPACE-PASS" in output and b"Kernel panic" not in output,
+            "No successful virtual PID 1 boot. Inspect " + str(log))
+    print("QEMU virt userspace passed. This does not test the Yoga firmware or hardware.")
+
+
+def native_kernel():
+    configure()
+    heading("Compile the 83QR EFI stub and paired DTB")
+    make("Image", "qcom/" + DTS + ".dtb")
+    validate_config((OBJ / ".config").read_text())
+    boot = OBJ / "arch/arm64/boot"
+    image = OUT / "Image"
+    dtb = OUT / (DTS + ".dtb")
+    shutil.copyfile(boot / "Image", image)
+    shutil.copyfile(boot / "dts/qcom" / dtb.name, dtb)
+    require(capture("fdtget", "-t", "s", dtb, "/", "compatible").split() ==
+            ["lenovo,yoga-slim7x-gen11", "qcom,glymur"], "Wrong root DT compatible")
+    return image, dtb
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=["configure", "kernel", "all"], default="all", nargs="?")
+    stage = parser.parse_args().stage
+    require(platform.system() == "Linux" and platform.machine() in ("aarch64", "x86_64"),
+            "Use Linux on x86-64 or AArch64, including WSL 2")
+    require(os.getuid() != 0, "Run as an ordinary Linux user")
+    require(JOBS > 0 and not re.search(r"[\s:]", str(WORK) + str(ROOT)), "Check jobs and paths")
+    require(sha(BOARD) == BOARD_SHA, "Board source hash mismatch")
+    WORK.mkdir(parents=True, exist_ok=True)
+    OUT.mkdir(exist_ok=True)
+    for path in (ROOT, WORK):
+        require(capture("stat", "-f", "-c", "%T", path) not in ("9p", "drvfs", "vfat", "ntfs", "fuseblk"),
+                "Use the Linux filesystem for checkout and work")
+    os.environ.update(SGL_WORK_DIR=str(WORK), KAS_WORK_DIR=str(WORK),
+                      KAS_BUILD_DIR=str(WORK / "build"), SGL_JOBS=str(JOBS))
+    require(not capture("git", "status", "--porcelain", "--untracked-files=normal"),
+            "Build from a clean committed checkout")
+    heading("Test media tools before compiling")
+    for tool in ("xorriso", "mformat", "mmd", "mcopy", "fdtget", "make", "curl", "qemu-system-aarch64"):
+        require(shutil.which(tool), "Missing tool: " + tool)
+    run("sh", "-n", "meta-sgl-lenovo-glymur/recipes-core/sgl-yoga-init/files/init")
+    run(PY, "-B", "tests/test_config.py", "-v")
+    run(PY, "-B", "tests/test_iso.py", "-v")
+    source()
+    if stage == "kernel":
+        native_kernel()
+        return
+    configure()
+    configure(virt=True)
+    if stage == "configure":
+        return
+    rd = userspace()
+    smoke(rd)
+    image, dtb = native_kernel()
+    heading("Build, re-read and compare the hybrid ISO")
+    run(PY, "scripts/pack-iso", image, dtb, rd, ISO)
+    run(PY, "scripts/verify-iso", ISO, image, dtb, rd)
+    layers = {p.name: capture("git", "rev-parse", "HEAD", cwd=p)
+              for p in (WORK / "layers").iterdir() if (p / ".git").exists()}
+    manifest = {"commit": os.environ.get("SGL_SOURCE_COMMIT") or capture("git", "rev-parse", "HEAD"),
+                "linux_7_4_tar_xz": LINUX_SHA, "layers": layers, "host": platform.machine(),
+                "kas": capture("kas", "--version"), "qemu_initramfs": "pass", "hardware": "untested",
+                "sha256": {p.name: sha(p) for p in (image, dtb, rd, ISO, OUT / "yoga.config")}}
+    (OUT / "build.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"Verified {ISO}. No boot or installation has been performed on hardware.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, sp.SubprocessError) as exc:
+        sys.exit(f"Build stopped: {exc}")
