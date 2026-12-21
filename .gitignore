@@ -1,0 +1,36 @@
+# local worktrees, build trees and images
+/work/
+/build/
+.env*
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+*.iso
+*.img
+*.wic*
+*.raw
+*.deb
+*.zip
+*.bundle
+*.log
+*.rootfs.*
+*.dtb
+*.cpio
+*.squashfs
+*.tar*
+# Never check in private firmware, device reports or keys
+83QR/
+firmware/
+private/
+*.elf
+*.mbn
+*.bin
+*.fw
+*.key
+*.pem
+*.p12
+*.pfx
+*.kdbx
+*.ovpn
+reference/ubuntu-probe/build/

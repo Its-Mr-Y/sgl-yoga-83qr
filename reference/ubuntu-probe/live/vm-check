@@ -1,0 +1,18 @@
+#!/bin/sh
+exec >/dev/console 2>&1
+printf 'YOGA_TEST: systemd running; '; uname -r
+modprobe -n msm && modprobe -n dwc3_qcom && modprobe -n ath12k_wifi7 && echo 'YOGA_TEST: module database OK'
+for i in $(seq 1 50); do
+ if pgrep -u ubuntu -x gnome-shell >/dev/null; then
+    echo 'YOGA_TEST: GNOME Shell running as ubuntu'; sleep 8
+    loginctl list-sessions --no-legend
+    systemctl is-active graphical.target
+    systemctl --failed --no-legend --no-pager
+    pgrep -a -f '^/snap/ubuntu-desktop-bootstrap' || :
+    echo 'YOGA_TEST: finished'; exit 0
+ fi
+ if [ "$i" = 25 ]; then ps -u ubuntu -o comm | head -40; loginctl list-sessions; journalctl -b --no-pager -p err | tail -18; fi
+ sleep 2
+done
+systemctl status display-manager --no-pager | tail -15
+systemctl --failed --no-legend --no-pager

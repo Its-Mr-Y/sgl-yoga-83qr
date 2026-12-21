@@ -1,0 +1,36 @@
+Yoga Slim 7x Gen 11 / 83QR — 2026-12-21
+
+Checked primary and backup GPT headers, partition arrays and EFI type; 4643330048 bytes
+Verified 437 files against Casper manifest
+Verified ARM64 bootloader, GRUB, EFI kernel, board ID and NVMe policy
+f9c0edf5eb829cba3f6eb2ef910256389fbc9c8ee4b0edec5971d1ebb63dec3a  Yoga-83QR-Live-arm64.iso
+
+UEFI test: Apple Virtualization, ARM64, 3 vCPUs, 4 GiB, virtio graphics,
+read-only ISO as the only block device; generic VM GRUB entry. No Lenovo DTB
+was injected into the VM. This checks the live desktop path, NOT the board.
+The module check is a dry run resolving msm, dwc3_qcom and ath12k_wifi7.
+Selected lines from the final serial log:
+
+YOGA_TEST: Ubuntu overlay mounted
+YOGA_TEST: systemd running; 7.4.0-070400-generic
+YOGA_TEST: module database OK
+[  OK  ] Reached target graphical.target - Graphical Interface.
+[  OK  ] Started session-1.scope - Session 1 of User ubuntu.
+[  OK  ] Finished casper-md5check.service -…md5check Verify Live ISO checksums.
+YOGA_TEST: GNOME Shell running as ubuntu
+● anacron.service   loaded failed failed Run anacron jobs
+● pd-mapper.service loaded failed failed Qualcomm PD mapper service
+YOGA_TEST: finished
+[   60.731064] psi: inconsistent task state! task=3719:gst-plugin-scan cpu=0 psi_flags=1c clear=a set=0
+
+The host stopped the disposable VM after the test finished. SSSD responder
+socket dependency messages were also logged during startup.
+
+Outstanding: Qualcomm PD mapper and anacron were reported failed. This virtual
+machine lacks Qualcomm remote processors. The cause of the service failures
+and the kernel pressure-stall accounting warning has not been established.
+These are not clean qualification results. GNOME Shell was detected by process
+name as the live user, not visually or interactively tested. The stock installer
+backend was present; use Try only. No physical device, internal disk, hardware
+driver, suspend/resume, stability, security or environmental validation was done.
+The Windows collector has not been run here. See README.md for the hardware test.

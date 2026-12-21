@@ -1,0 +1,16 @@
+#!/bin/sh
+# Read-only inventory. Deliberately omit DMI serials, MAC addresses and SSIDs.
+printf 'Kernel: '; uname -r
+for f in /sys/class/dmi/id/product_name /sys/class/dmi/id/bios_version /proc/device-tree/model; do
+    if [ -r "$f" ]; then printf '%s: ' "${f##*/}"; tr -d '\000\n' <"$f"; echo; fi
+done
+for f in /sys/class/drm/card*-*/status /sys/class/power_supply/*/status /sys/class/power_supply/*/capacity /sys/class/remoteproc/*/state; do
+    if [ -r "$f" ]; then printf '%s: ' "$f"; cat "$f"; fi
+done
+for f in /sys/class/net/*/device/driver; do [ ! -L "$f" ] || echo "Network driver: $(basename "$(readlink "$f")")"; done
+grep '^N: Name=' /proc/bus/input/devices
+for f in qcadsp8480.mbn adsp_dtbs.elf qccdsp8480.mbn cdsp_dtbs.elf; do
+    if [ -f /lib/firmware/qcom/glymur/LENOVO/83QR/"$f" ]; then echo "$f present"; else echo "$f not bundled"; fi
+done
+printf 'NVMe namespaces visible: '; ls /sys/block | grep -c '^nvme' || :
+systemctl --failed --no-legend --no-pager

@@ -1,0 +1,30 @@
+#!/bin/sh
+set -e
+[ "${1:-}" != prereqs ] || exit 0
+release=$(uname -r)
+mkdir -p /root/usr/lib/modules /root/usr/lib/firmware /root/usr/local/bin
+cp -a "/usr/lib/modules/$release" /root/usr/lib/modules/
+(cd /usr/lib/firmware && find . -type f) | while read -r item; do
+    mkdir -p "/root/usr/lib/firmware/${item%/*}"
+    rm -f "/root/usr/lib/firmware/$item"
+    cp "/usr/lib/firmware/$item" "/root/usr/lib/firmware/$item"
+done
+cp /yoga-report /root/usr/local/bin/yoga-report
+chmod 755 /root/usr/local/bin/yoga-report
+# Suppress the standard installer shortcuts in the volatile live overlay only.
+rm -f /root/home/ubuntu/Desktop/ubuntu-desktop-bootstrap*.desktop
+for i in /root/etc/xdg/autostart/*bootstrap*.desktop /root/etc/xdg/autostart/*installer*.desktop; do
+    [ ! -f "$i" ] || rm -f "$i"
+done
+# Avoid automatic suspend on a board which hasn't yet been resume-tested.
+mkdir -p /root/etc/systemd/sleep.conf.d
+printf '[Sleep]\nAllowSuspend=no\nAllowHibernation=no\n' >/root/etc/systemd/sleep.conf.d/90-yoga-live.conf
+if grep -qw 'yoga.vm=1' /proc/cmdline; then
+    echo 'YOGA_TEST: Ubuntu overlay mounted' >/dev/console
+    ls /root/etc/xdg/autostart/ | grep -Ei 'install|bootstrap|ubiquity' >/dev/console || :
+    cp /vm-check /root/usr/local/bin/vm-check
+    chmod 755 /root/usr/local/bin/vm-check
+    mkdir -p /root/etc/systemd/system/multi-user.target.wants
+    printf '[Unit]\nDescription=ARM live media check\nAfter=systemd-user-sessions.service\n[Service]\nType=simple\nExecStart=/usr/local/bin/vm-check\nStandardOutput=journal+console\n' >/root/etc/systemd/system/yoga-check.service
+    ln -sf ../yoga-check.service /root/etc/systemd/system/multi-user.target.wants/yoga-check.service
+fi

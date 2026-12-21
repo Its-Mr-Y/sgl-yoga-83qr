@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Run as a regular user on Linux for builds. Only writes to the selected work tree.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+rev=f5a226c6e6ce0bd323ac857c69ab7f0939a623a4
+url=https://github.com/Space-Grade-Linux/meta-sgl.git
+export KAS_WORK_DIR=${SGL_WORK_DIR:-$root/work}
+case "$KAS_WORK_DIR" in /*) ;; *) echo 'Set SGL_WORK_DIR to an absolute path.' >&2; exit 2;; esac
+case "$KAS_WORK_DIR" in *' '*|*':'*) echo 'No spaces or colons in work path.' >&2; exit 2;; esac
+src=$KAS_WORK_DIR/layers/meta-sgl
+case ${1:-} in
+  fetch|check|build) ;;
+  *) echo 'Usage: scripts/sgl fetch | check | build {base|core|world}' >&2; exit 2;;
+esac
+case ${2:-base} in
+  base) file=sgl-scarthgap-qemuarm64.yml;;
+  core) file=sgl-scarthgap-spaceros-jazzy-2026.04-core-qemuarm64.yml;;
+  world) file=sgl-scarthgap-spaceros-jazzy-2026.04-qemuarm64.yml;;
+  *) echo 'Unknown profile' >&2; exit 2;;
+esac
+if [[ $1 == fetch && ! -e $src ]]; then
+  mkdir -p "$KAS_WORK_DIR/layers"
+  git init -q "$src"
+  git -C "$src" remote add origin "$url"
+  git -C "$src" fetch --depth=1 origin "$rev"
+  git -C "$src" checkout -q --detach "$rev"
+fi
+if [[ ! -e $src/.git ]] || [[ $(git -C "$src" rev-parse HEAD) != "$rev" ]] || [[ -n $(git -C "$src" status --porcelain) ]]; then
+  echo "Need clean meta-sgl checkout $rev in $src. Run scripts/sgl fetch in an empty workspace." >&2; exit 1
+fi
+python3 "$root/scripts/check.py" "$src"
+if [[ $1 == build ]]; then
+  [[ $(uname -s) == Linux && $(id -u) != 0 ]] || { echo 'Build as a regular Linux user.' >&2; exit 1; }
+  [[ $# == 2 ]] || { echo 'Select base, core, or world explicitly.' >&2; exit 2; }
+  command -v kas >/dev/null || { echo 'Install kas in your Linux Python environment.' >&2; exit 1; }
+  cd "$KAS_WORK_DIR"
+  echo "QEMU only: $file — not an 83QR disk image."
+  exec kas build "$src/kas/$file:$src/kas/ci/local-checkout.yml"
+fi
