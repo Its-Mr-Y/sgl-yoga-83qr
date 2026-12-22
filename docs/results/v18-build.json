@@ -1,0 +1,55 @@
+{
+  "commit": "92db033749e894b14760af212b4030765fac4460",
+  "components_commit": "5d10363cf3277e31b24b5b40b912af28b3bf0748",
+  "sha256": {
+    "Image": "64d709abfa25f49ee7c6f91f681b1e53bc556cf40c81c50ec74e209751e1f402",
+    "luks-tools.cpio.gz": "83d8210245b2912eae98b46753464d8b3fd410b07d1f868d09e47d54352dbfd9",
+    "luks-vm.config": "1d33ad58770374284055d54d99b663ee71d6874610415d2db15691e2616583b4",
+    "luks.config": "d576843ba0d6ba164b275c58ee6d8b91552c6679df817f3842ae12dff0d339ef",
+    "virtual-Image": "7b4b4ad10e42403fa5a7d9569ba6b8d78dbd27b739b36e6f7b9e5b7c1f7efde0",
+    "BOOTAA64.EFI": "2996321b1d2749a561e32b020c6efbb2e377347ab936c87c71a3f695edd70715",
+    "YOGA.DTB": "d9cfa177335b50a9c8a3718dbdd555307b927a493815886e09dc07406d49df4f",
+    "installed.cpio.gz": "a5760a3db08ea5f9580044673eeb411b77e9c79fec2011e97e6c29aa45e702cf",
+    "system.ext4": "eedbdbaec20b6436e3d97215c8567778998bdb8aca0b682abcfe0af719c0d3b0",
+    "tools.cpio.gz": "8148c02f73425cad0397d866d81af467f710fe123d440816699d63c300c8c2e1",
+    "installer.cpio.gz": "6ead42d24fa61122b92ed4d266262cb4e271599d464d30a8dc40d4857c01925c",
+    "SGL-83QR-v1.8-Xfce-LUKS2-ERASE-SSD.img": "863e999e8b8ee79d354753c00f3260069ceccb94b8e9229fc288b9839e8e1592",
+    "SGL-83QR-v1.8-Xfce-LUKS2-ERASE-SSD.iso": "abea3a09806cac7f788dbd39bd4fc6e5f307e2a99f6aeef6f3a851c284cd7746"
+  },
+  "rehearsal": {
+    "sha256": {
+      "installer_initrd": "e502dc1e707c6b088c979dc5b448c37235b1defdaee89abec87260b70cfc9d48",
+      "SGL.EFI": "7b4b4ad10e42403fa5a7d9569ba6b8d78dbd27b739b36e6f7b9e5b7c1f7efde0",
+      "INITRD.GZ": "a5760a3db08ea5f9580044673eeb411b77e9c79fec2011e97e6c29aa45e702cf"
+    },
+    "markers": [
+      "LUKS-TRIAL",
+      "LUKS-TRIAL-PASS",
+      "reboot: Power down",
+      "TRIAL-DISK-BLANK",
+      "LUKS-FORMAT",
+      "LUKS-ROOT-VERIFIED",
+      "INSTALL-PASS",
+      "reboot: Power down",
+      "LUKS2-HEADER",
+      "ESP-READBACK-PASS",
+      "LUKS-UNLOCK",
+      "LUKS-OPEN",
+      "DISK-ROOT-PASS",
+      "multi-user.target",
+      "graphical.target",
+      "NETWORKMANAGER-ACTIVE",
+      "GRAPHICAL-LOGIN"
+    ]
+  },
+  "hardware": "untested",
+  "linux_firmware": "e08b01ffbcfea57ec1ce97ed20f11520cc09a906",
+  "tests": {
+    "trial_ssd_unchanged": "pass",
+    "vm_luks2_install": "pass",
+    "vm_unlock_and_login": "pass",
+    "iso_fat": "pass",
+    "efi_stub": "pass"
+  },
+  "finished_utc": "2026-12-22T04:48:07.543677+00:00"
+}
