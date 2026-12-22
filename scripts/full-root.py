@@ -32,16 +32,16 @@ def digest(path):
         return hashlib.file_digest(source, "sha256").digest()
 
 
-def deployment(work, tar):
+def deployment(work, tar, image_name=IMAGE):
     """Both unversioned names must refer to exactly one Yocto build."""
     arc["regular"](tar)
     files = []
     for suffix in (".tar.gz", ".ext4"):
-        found = list((work / "build").glob(f"tmp*/deploy/images/yoga-83qr/{IMAGE}{suffix}"))
+        found = list((work / "build").glob(f"tmp*/deploy/images/yoga-83qr/{image_name}{suffix}"))
         check(len(found) == 1, f"Expected one deployed Wi-Fi {suffix} image")
         folder = found[0].parent
         path = found[0].resolve(strict=True)
-        check(path.parent == folder and path.name.startswith(IMAGE) and path.name.endswith(suffix),
+        check(path.parent == folder and path.name.startswith(image_name) and path.name.endswith(suffix),
               "Unexpected deployment path")
         arc["regular"](path)
         files.append(path)
@@ -188,12 +188,17 @@ def tools_archive(tools, output, early, *, encrypted=False):
           "Early firmware readback mismatch")
 
 
-def build(stage: Path, components: Path, tools: Path) -> tuple[Path, Path, dict[str, bytes]]:
+def build(stage: Path, components: Path, tools: Path, *, encrypted=False) -> tuple[Path, Path, dict[str, bytes]]:
     check(stage.is_dir() and not stage.is_symlink(), "Expected private build stage")
     work = Path(os.environ["SGL_WORK_DIR"]).resolve(strict=True)
     tar = components / "wifi.tar.gz"
-    original = deployment(work, tar)
-    added, entries, early = plan(wifi["desktop"](tar), fw["fetch"](work / "wifi-firmware"))
+    original = deployment(work, tar, "sgl-yoga-luks-desktop-yoga-83qr" if encrypted else IMAGE)
+    tree = wifi["desktop"](tar)
+    added, entries, early = plan(tree, fw["fetch"](work / "wifi-firmware"))
+    if encrypted:
+        for name in ("usr/sbin/cryptsetup", "usr/sbin/dmsetup"):
+            check(stat.S_ISREG(tree[name][0]) and tree[name][0] & 0o111, "Missing installed LUKS tools")
+            entries[name] = tree[name]
     desktop, archive = stage / "system.ext4", stage / "tools.cpio.gz"
     with tempfile.TemporaryDirectory(dir=stage) as folder:
         image = Path(folder) / "system.ext4"
@@ -205,6 +210,6 @@ def build(stage: Path, components: Path, tools: Path) -> tuple[Path, Path, dict[
         inject(image, {k: entries[k] for k in added})
         subprocess.run(["e2fsck", "-fn", image.resolve()], check=True)
         verify(image, entries)
-        tools_archive(tools, archive, early)
+        tools_archive(tools, archive, early, encrypted=encrypted)
         os.link(image, desktop)
     return desktop, archive, early

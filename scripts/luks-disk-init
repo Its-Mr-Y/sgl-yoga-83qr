@@ -1,0 +1,239 @@
+#!/bin/sh
+# Installed v1.8 system only. All filesystem checks use the unlocked mapping.
+[ "$$" -eq 1 ] || exit 1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 077
+sys=/sys
+proc=/proc
+dev=/dev
+root=/newroot
+mode=unknown
+mounted=no
+opened=no
+
+fail() {
+    echo "SGL-83QR: DISK-FAIL $1"
+    if [ "$mounted" = yes ]; then umount "$root" 2>/dev/null || :; fi
+    if [ "$opened" = yes ]; then cryptsetup close sglroot || :; fi
+    if [ "$mode" != vm ]; then
+        echo "Boot stopped. Powering off in 15 seconds."
+        sleep 15
+    fi
+    poweroff -f
+    while :; do sleep 60; done
+}
+
+detect_board() {
+    dt="$sys/firmware/devicetree/base"
+    compat=$(tr '\000' '\n' < "$dt/compatible") || return 1
+    cmdline=$(cat "$proc/cmdline") || return 1
+    case " $cmdline " in
+        *" sgl_virt_disk "*)
+            [ "$compat" = linux,dummy-virt ] || return 1
+            mode=vm
+            drive=vda
+            esp=vda1
+            part=vda2
+            terminal="$dev/ttyAMA0"
+            return 0 ;;
+    esac
+    [ "$compat" = "$(printf 'lenovo,yoga-slim7x-gen11\nqcom,mahua')" ] || return 1
+    set -- "$dt"/cpus/cpu@*
+    [ "$#" -eq 12 ] && grep -qx 83QR "$sys/class/dmi/id/product_name" || return 1
+    soc="$dt/soc@0"
+    set -- "$soc"/pcie@*/linux,pci-domain
+    [ "$#" -eq 4 ] || return 1
+    printf '\000\000\000\004' | cmp -s - "$soc/pcie@1bf0000/linux,pci-domain" &&
+    printf '\000\000\000\005' | cmp -s - "$soc/pcie@1b40000/linux,pci-domain" &&
+    printf '\000\000\000\006' | cmp -s - "$soc/pcie@1c00000/linux,pci-domain" &&
+    printf '\000\000\000\007' | cmp -s - "$soc/pcie@1b80000/linux,pci-domain" || return 1
+    for port in pcie@1bf0000 phy@1bf6000 pcie@1b40000 phy@1b50000; do
+        printf 'okay\000' | cmp -s - "$soc/$port/status" || return 1
+    done
+    for port in pcie@1c00000 phy@1c06000 pcie@1b80000 phy@1b90000; do
+        printf 'disabled\000' | cmp -s - "$soc/$port/status" || return 1
+    done
+    mode=yoga
+    drive=nvme0n1
+    esp=nvme0n1p1
+    part=nvme0n1p2
+    terminal="$dev/tty1"
+}
+
+match_number() {
+    [ ! -L "$1" ] && echo "$2" | grep -Eq '^[0-9]+:[0-9]+$' &&
+        [ "$(stat -c '%t:%T' "$1")" = "$(printf '%x:%x' "${2%:*}" "${2#*:}")" ]
+}
+
+match_node() {
+    [ -b "$dev/$1" ] &&
+        [ "$(readlink -f "$sys/class/block/$1")" = "$(readlink -f "$2")" ] &&
+        match_number "$dev/$1" "$(cat "$2/dev")"
+}
+
+select_partition() {
+    node="$sys/block/$drive"
+    [ -d "$node/$part" ] || return 1
+    set -- "$node"/"$drive"*
+    [ "$#" -eq 2 ] && [ -d "$node/$esp" ] || return 1
+    route=$(readlink -f "$node") && blocks=$(cat "$node/size") &&
+        seq=$(cat "$node/diskseq") && [ -n "$seq" ] || return 1
+    case "$mode" in
+        yoga)
+            [ "$drive" = nvme0n1 ] && [ "$blocks" = 2000409264 ] || return 1
+            case "$route" in */1b40000.pcie/pci0005:00/*/nvme/nvme0/nvme0n1) ;; *) return 1 ;; esac
+            [ "$(cat "$sys/class/nvme/nvme0/transport")" = pcie ] &&
+                [ -n "$(cat "$sys/class/nvme/nvme0/model")" ] || return 1 ;;
+        vm)
+            [ "$drive" = vda ] && [ "$blocks" = 33554432 ] || return 1
+            case "$route" in */virtio*/block/vda) ;; *) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+    [ "$(cat "$node/removable")" = 0 ] && [ "$(cat "$node/ro")" = 0 ] &&
+        [ "$(cat "$node/queue/logical_block_size")" = 512 ] &&
+        [ "$(cat "$node/$esp/partition")" = 1 ] &&
+        [ "$(cat "$node/$esp/start")" = 2048 ] &&
+        [ "$(cat "$node/$esp/size")" = 2097152 ] &&
+        grep -qx 'PARTNAME=SGL83QR-ESP' "$node/$esp/uevent" &&
+        [ "$(cat "$node/$part/partition")" = 2 ] &&
+        [ "$(cat "$node/$part/start")" = 2099200 ] &&
+        [ "$(cat "$node/$part/ro")" = 0 ] &&
+        grep -qx 'PARTNAME=SGL83QR-ROOT' "$node/$part/uevent" &&
+        match_node "$drive" "$node" && match_node "$esp" "$node/$esp" &&
+        match_node "$part" "$node/$part" || return 1
+    partno=$(cat "$node/$part/dev") && size=$(cat "$node/$part/size") &&
+        [ "$size" -gt 0 ] && [ "$size" -le "$((blocks - 2099200 - 33))" ] || return 1
+    identity="$route/$seq/$(cat "$node/dev")/$partno/$size"
+}
+
+wait_for_partition() {
+    seconds=0
+    until select_partition; do
+        [ "$seconds" -lt 30 ] || return 1
+        sleep 1 || return 1
+        seconds=$((seconds + 1))
+    done
+    set -- "$sys"/block/*
+    [ "$#" -eq 1 ] && [ "$1" = "$node" ] || return 1
+    set -- "$node/$part"/holders/*
+    [ ! -e "$1" ] && [ ! -e "$dev/mapper/sglroot" ] && [ ! -L "$dev/mapper/sglroot" ]
+}
+
+mapping() {
+    select_partition && [ "$identity" = "$original" ] || return 1
+    set -- "$sys"/block/*
+    [ "$#" -eq 2 ] || return 1
+    set -- "$sys"/block/dm-*
+    [ "$#" -eq 1 ] && [ -d "$1/dm" ] || return 1
+    mapped=$1
+    dm=${mapped##*/}
+    echo "$dm" | grep -Eq '^dm-[0-9]+$' &&
+        [ "$(cat "$mapped/dm/name")" = sglroot ] &&
+        [ "$(cat "$mapped/dm/suspended")" = 0 ] &&
+        [ "$(cat "$mapped/ro")" = 0 ] && match_node "$dm" "$mapped" || return 1
+    set -- "$mapped"/slaves/*
+    [ "$#" -eq 1 ] && [ "${1##*/}" = "$part" ] &&
+        [ "$(readlink -f "$1")" = "$route/$part" ] &&
+        [ "$(cat "$1/dev")" = "$partno" ] || return 1
+    set -- "$node/$part"/holders/*
+    [ "$#" -eq 1 ] && [ "$(readlink -f "$1")" = "$(readlink -f "$mapped")" ] || return 1
+    # devtmpfs provides dm-N even when udev has not created /dev/mapper/sglroot.
+    device="$dev/$dm"
+    devno=$(cat "$mapped/dev") && dmseq=$(cat "$mapped/diskseq") &&
+        [ -n "$dmseq" ] && [ "$devno" != "$partno" ] || return 1
+    map_id="$device/$devno/$dmseq"
+}
+
+wait_for_mapping() {
+    seconds=0
+    until mapping; do
+        [ "$seconds" -lt 5 ] || return 1
+        sleep 1 || return 1
+        seconds=$((seconds + 1))
+    done
+}
+
+mount_matches() {
+    while read -r id parent source subtree target opts rest; do
+        [ "$target" = "$root" ] || continue
+        [ "$source" = "$devno" ] && [ "$subtree" = / ] || return 1
+        case ",$opts," in *",$1,"*) ;; *) return 1 ;; esac
+        case "$rest" in *"- ext4 "*) return 0 ;; *) return 1 ;; esac
+    done < "$proc/self/mountinfo"
+    return 1
+}
+
+installed_root() {
+    for directory in etc usr usr/lib usr/sbin usr/lib/systemd dev; do
+        [ -d "$root/$directory" ] && [ ! -L "$root/$directory" ] || return 1
+    done
+    for file in etc/sgl-83qr-installed usr/lib/os-release usr/lib/systemd/systemd; do
+        [ -f "$root/$file" ] && [ ! -L "$root/$file" ] || return 1
+    done
+    printf 'SGL83QR-v18-luks\n' | cmp -s - "$root/etc/sgl-83qr-installed" &&
+        grep -qx 'ID=sgl' "$root/usr/lib/os-release" &&
+        [ "$(readlink "$root/sbin")" = usr/sbin ] &&
+        [ "$(readlink "$root/usr/sbin/init")" = ../lib/systemd/systemd ] &&
+        [ -x "$root/sbin/init" ]
+}
+
+root_link() {
+    if [ ! -e "$dev/root" ] && [ ! -L "$dev/root" ]; then
+        ln -s "$device" "$dev/root" || return 1
+    fi
+    [ -L "$dev/root" ] && [ "$(readlink "$dev/root")" = "$device" ]
+}
+
+unlock() {
+    [ -c "$terminal" ] && [ ! -L "$terminal" ] || return 1
+    # Keep printk messages off the password line. Only cryptsetup reads input.
+    read -r level other < "$proc/sys/kernel/printk" && [ -n "$level" ] || return 1
+    settings=$(stty -g < "$terminal") || return 1
+    echo 1 > "$proc/sys/kernel/printk" || return 1
+    if stty -echo -echonl < "$terminal"; then
+        echo "SGL-83QR: LUKS-UNLOCK" > "$terminal"
+        echo "Unlock Space Grade Linux. Typed characters stay hidden." > "$terminal"
+        if setsid cttyhack cryptsetup open --type luks2 --tries 3 "$dev/$part" sglroot \
+                < "$terminal" > "$terminal" 2>&1; then
+            opened=yes
+        fi
+    fi
+    echo "$level" > "$proc/sys/kernel/printk" || return 1
+    stty "$settings" < "$terminal" && [ "$opened" = yes ]
+}
+
+# Console stays open across devtmpfs relocation.
+mount -t devtmpfs devtmpfs /dev || fail dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc -o nosuid,nodev,noexec proc /proc || fail proc
+mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys || fail sysfs
+detect_board || fail board
+for tool in cryptsetup setsid cttyhack stty switch_root; do
+    command -v "$tool" >/dev/null || fail "missing $tool"
+done
+mkdir -p /run/cryptsetup && [ ! -L /run/cryptsetup ] || fail locks
+[ -c /dev/mapper/control ] && match_number /dev/mapper/control \
+    "$(cat /sys/class/misc/device-mapper/dev)" || fail mapper-control
+wait_for_partition || fail selection
+original=$identity
+cryptsetup isLuks --type luks2 "$dev/$part" || fail luks2
+unlock || fail unlock
+wait_for_mapping || fail mapping
+unlocked=$map_id
+echo "SGL-83QR: LUKS-OPEN"
+mkdir -p "$root" && [ ! -L "$root" ] || fail directory
+mount -t ext4 -o ro,noload "$device" "$root" || fail read-only
+mounted=yes
+mount_matches ro && installed_root || fail identity
+umount "$root" || fail unmount
+mounted=no
+mapping && [ "$map_id" = "$unlocked" ] || fail changed
+root_link || fail root-link
+mount -t ext4 -o rw "$device" "$root" || fail read-write
+mounted=yes
+mapping && [ "$map_id" = "$unlocked" ] && mount_matches rw && installed_root || fail recheck
+umask 022
+umount /sys && umount /proc || fail teardown
+mount -o move /dev /newroot/dev || fail move
+echo "SGL-83QR: DISK-ROOT-PASS"
+exec switch_root /newroot /sbin/init

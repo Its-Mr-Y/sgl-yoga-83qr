@@ -1,0 +1,12 @@
+# Keep the early tools profile and the installed desktop as distinct images.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-luks.yml
+
+target:
+  - sgl-yoga-luks-desktop
+
+local_conf_header:
+  yoga_luks_desktop: |
+    IMAGE_FSTYPES:pn-sgl-yoga-luks-desktop = "ext4 tar.gz"
