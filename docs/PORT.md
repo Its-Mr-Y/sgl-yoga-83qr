@@ -20,7 +20,7 @@ Windows on this 83QR contains all four names in the Qualcomm Driver Store packag
 
 ## Current hardware status
 
-The [v1.2 rescue trial](HARDWARE-TRIAL.md) reached an interactive console on this machine. The [v1.3 installer](INSTALLER.md) now includes an Xfce desktop, PCIe5 and NVMe, with a successful isolated installation and graphical login check. The v1.3.1 menu showed the onboard NVMe and its four partitions read-only on the physical Yoga. The owner subsequently confirmed a working Xfce session in RAM. See the [dual-boot plan](DUAL-BOOT.md) for the revised installation target and remaining hardware checks.
+The [v1.2 rescue trial](HARDWARE-TRIAL.md) reached an interactive console on this machine. The [v1.3 installer](INSTALLER.md) now includes an Xfce desktop, PCIe5 and NVMe, with a successful isolated installation and graphical login check. The v1.3.1 menu showed the onboard NVMe and its four partitions read-only on the physical Yoga. The owner confirmed a working Xfce session in RAM, Wi-Fi internet access in SGL and a successful [v1.8 LUKS2 RAM test](HARDWARE-TRIAL.md#v18-on-the-physical-yoga). The current [encrypted whole-SSD plan](LUKS-XFCE.md) still needs an internal UEFI boot, unlock and persistent desktop login on the Yoga.
 
 ## Original roadmap and longer-term goals
 

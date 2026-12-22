@@ -39,3 +39,9 @@ On December 21 the owner reached Xfce and used the terminal on the internal disp
 The live root was in RAM. This test did not exercise persistent login, SSD writes, internal firmware startup or Wi-Fi. The Windows network driver identifies a Qualcomm FastConnect 7800, PCI 17cb:1107. The board describes a WCN7850 on PCIe4. The shipping kernel configuration has CFG80211, MHI_BUS and loadable modules disabled. No ath12k driver, radio firmware or Wi-Fi connection manager was included. The earlier failure with both PCIe4 and PCIe6 enabled does not isolate a cause.
 
 A future wireless test should change one controller at a time on separate live media. Keep the cellular host off, initially leave NVMe off, validate the PCIe4 link and driver prerequisites, and verify the correct firmware and board data before trying association. Keep the offline installer and Windows bootable during that work.
+
+## v1.8 on the physical Yoga
+
+The owner reported that the **T** trial passed on the 83QR using the [v1.8 encrypted installer](LUKS-XFCE.md). The trial accepts a disposable passphrase, creates and opens a LUKS2 volume in RAM, checks a short write and readback through the mapping, closes it and checks the SSD read-only flag again. The owner also confirmed Wi-Fi internet access in SGL. The exact live image used for that connection was not recorded.
+
+The [build report](results/v18-build.json) records the earlier automated VM tests and the hardware status at build time. The RAM trial does not exercise SSD installation, firmware boot from the internal EFI partition, unlock of the installed root or persistent Xfce login. Check connectivity again after installation.

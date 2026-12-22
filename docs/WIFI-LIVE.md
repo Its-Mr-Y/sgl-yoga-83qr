@@ -1,6 +1,6 @@
 # v1.6 Xfce Wi-Fi trial for Yoga 83QR
 
-This experiment tests the internal WCN7850 on the 12-core X2E-80-100 in RAM. It does not install SGL or change the v1.5 dual-boot system. A physical association, a working IP connection and stable display still require a Yoga test. The v1.3 loss of video with three PCIe controllers active remains unexplained.
+This experiment tests the internal WCN7850 on the 12-core X2E-80-100 in RAM. It does not install SGL or change the v1.5 dual-boot system. The owner later [reported Wi-Fi internet access in SGL](HARDWARE-TRIAL.md#v18-on-the-physical-yoga). The exact live image was not recorded. Retest after installation and check display stability. The v1.3 loss of video with three PCIe controllers active remains unexplained.
 
 ## Scope
 

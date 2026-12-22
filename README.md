@@ -2,13 +2,15 @@
 
 The experimental [v1.8 LUKS2 installer](docs/LUKS-XFCE.md) encrypts the installed system and home directories. Its **T** option tests a disposable volume in memory. **I** starts the whole-drive installation dialogue. The earlier v1.7 installer creates an unencrypted filesystem.
 
+The owner reported a successful [v1.8 RAM encryption trial](docs/HARDWARE-TRIAL.md#v18-on-the-physical-yoga) and internet access over Wi-Fi in SGL. The first boot from the encrypted internal SSD remains untested. See the [manual installation and first boot guide](docs/LUKS-XFCE.md#manual-installation-and-first-boot).
+
 ## December 21, 2026 build results
 
 | File | Verified in the lab | Still to verify on the Yoga |
 | --- | --- | --- |
-| [SGL-83QR-v1.6-Xfce-wifi-live.iso](docs/results/v16-build.json) | RAM desktop, NetworkManager, nmcli, LXDM and virtual EFI handoff | Wi-Fi association, DNS and display stability |
+| [SGL-83QR-v1.6-Xfce-wifi-live.iso](docs/results/v16-build.json) | RAM desktop, NetworkManager, nmcli, LXDM and virtual EFI handoff | Image-specific Wi-Fi checks and display stability |
 | [SGL-83QR-v1.7-Xfce-full-ERASE-SSD.iso](docs/results/v17-build.json) | Disposable disk installation, EFI file readback, VM disk boot, NetworkManager, graphical login and virtual EFI handoff | Wi-Fi and SSD together, interactive setup and internal UEFI boot |
-| [SGL-83QR-v1.8-Xfce-LUKS2-ERASE-SSD.iso](docs/results/v18-build.json) | RAM trial with blank disk preserved, LUKS2 installation, EFI file readback, cold VM unlock, NetworkManager, graphical login and virtual EFI handoff | RAM trial with built-in keyboard, Wi-Fi association, internal UEFI boot and installed unlock |
+| [SGL-83QR-v1.8-Xfce-LUKS2-ERASE-SSD.iso](docs/results/v18-build.json) | RAM trial with blank disk preserved, LUKS2 installation, EFI file readback, cold VM unlock, NetworkManager, graphical login and virtual EFI handoff | Internal UEFI boot, installed unlock and Wi-Fi after installation |
 
 The linked reports include SHA-256 hashes. The ISO files contain device firmware and are stored outside this repository. Keep an off-device copy. The first hardware check uses the **v1.6 live image**. The v1.7 menu is for a whole-SSD installation and offers a power-off option before any writes.
 
@@ -22,7 +24,7 @@ The linked reports include SHA-256 hashes. The ISO files contain device firmware
 
 **[First interactive bare-metal boot confirmed](docs/HARDWARE-TRIAL.md).** The [v1.2 Mahua](docs/V1.2.md) combined preview reached SGL rescue userspace on the 12-core X2E-80-100. The owner demonstrated keyboard input, diagnostics, payload verification and a manual shutdown. The Lenovo 83QR model covers several chips. The earlier 18-core device tree does not match this configuration.
 
-This port targets a native UEFI Space Grade Linux workstation. Keep Windows available through dual-boot validation. The v1 through v1.2 diagnostic images only run in RAM. Their kernels exclude PCI and NVMe.
+This port targets a native UEFI Space Grade Linux workstation. The v1.8 target is a whole-SSD installation. The v1.5 dual-boot instructions apply only to the earlier layout. The v1 through v1.2 diagnostic images only run in RAM. Their kernels exclude PCI and NVMe.
 
 ## v1.3.1 reached the installer and detected the onboard SSD
 
