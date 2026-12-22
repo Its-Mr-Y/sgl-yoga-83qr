@@ -1,0 +1,16 @@
+[Unit]
+Description=Restore the date from the hardware clock and the last sync
+DefaultDependencies=no
+ConditionPathExists=/var/lib/sgl-time/state
+After=systemd-remount-fs.service var-volatile-lib.service
+Before=sysinit.target time-set.target shutdown.target
+Wants=time-set.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/sgl-time restore
+
+[Install]
+WantedBy=sysinit.target

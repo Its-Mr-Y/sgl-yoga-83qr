@@ -51,7 +51,7 @@ First boot, checked about four minutes after startup. No failed units and no def
 | Bluetooth | Controller starts, loads firmware early and again from the installed root, and powers on. A scan returned no devices, which is inconclusive. Pairing not tested |
 | Third USB controller | Starts. No device was plugged into it |
 | USB storage | Drivers registered. No drive was attached |
-| Hardware clock | Runs but reads 1970, because it is read-only and no offset is stored. SGL has no NTP client, so the system starts at May 29, 2025 until the time is set |
+| Hardware clock | Runs but reads 1970, because it is read-only and no offset is stored. SGL has no NTP client, so the system started at May 29, 2025. [Time sync](../host/time-sync/README.md) was added afterwards |
 | USB-C status (UCSI) | **Fails:** `PPM init failed`. No Type-C ports are reported |
 | `adsp`, `cdsp` | Offline as expected without their firmware |
 

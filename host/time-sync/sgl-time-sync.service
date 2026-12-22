@@ -1,0 +1,14 @@
+[Unit]
+Description=Time sync with the Alpine BusyBox ntpd
+# Started by /etc/NetworkManager/dispatcher.d/50-sgl-time-sync on connection.
+ConditionPathExists=/opt/alpine/bin/busybox
+StartLimitIntervalSec=0
+
+[Service]
+# Run through Alpine's musl loader. No chroot or chroot mounts are needed.
+ExecStart=/opt/alpine/lib/ld-musl-aarch64.so.1 /opt/alpine/bin/busybox ntpd -n -N -S /usr/local/sbin/sgl-time -p 0.pool.ntp.org -p 1.pool.ntp.org -p 2.pool.ntp.org
+Restart=always
+RestartSec=30
+StateDirectory=sgl-time
+ProtectSystem=strict
+NoNewPrivileges=yes

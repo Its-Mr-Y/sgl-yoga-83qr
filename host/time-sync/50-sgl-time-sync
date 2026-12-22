@@ -1,0 +1,4 @@
+#!/bin/sh
+# NetworkManager dispatcher: $1 interface, $2 action.
+[ "$1" != lo ] && [ "$2" = up ] || exit 0
+exec systemctl --no-block start sgl-time-sync.service

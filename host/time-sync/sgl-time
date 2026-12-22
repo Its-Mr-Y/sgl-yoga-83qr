@@ -1,0 +1,43 @@
+#!/bin/sh
+# Keep the date across restarts. The PMIC clock ticks but Linux cannot set it,
+# so store the difference between it and real time after each NTP sync.
+#   sgl-time restore                       early at boot
+#   sgl-time step|stratum|periodic|unsync  called by busybox ntpd -S
+state=${SGL_TIME_STATE:-/var/lib/sgl-time/state}
+rtc=${SGL_TIME_RTC:-/sys/class/rtc/rtc0/since_epoch}
+
+number() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
+
+save() {
+    now=$(date +%s)
+    raw=$(cat "$rtc" 2>/dev/null)
+    number "$raw" || raw=0
+    umask 022
+    echo "$((now - raw)) $now" > "$state.new" && mv "$state.new" "$state"
+}
+
+restore() {
+    read -r offset last < "$state" || return 0
+    number "$offset" && number "$last" || { echo "Ignoring damaged $state"; return 0; }
+    target=$last
+    raw=$(cat "$rtc" 2>/dev/null)
+    if number "$raw"; then
+        real=$((raw + offset))
+        # A reset clock lands before the last sync. Ten years ahead is nonsense too.
+        if [ "$real" -ge "$last" ] && [ "$real" -lt "$((last + 315360000))" ]; then
+            target=$real
+        fi
+    fi
+    # Never move the clock backwards here. NTP can do that.
+    if [ "$(date +%s)" -lt "$target" ]; then
+        date -u -s "@$target" >/dev/null && echo "Clock restored to $(date -u)"
+    fi
+}
+
+case "$1" in
+    restore) restore ;;
+    step) save ;;
+    stratum|periodic) if number "$stratum" && [ "$stratum" -lt 16 ]; then save; fi ;;
+    unsync) ;;
+    *) echo "Usage: sgl-time restore" >&2; exit 2 ;;
+esac
