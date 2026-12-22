@@ -56,6 +56,12 @@ First boot, checked about four minutes after startup. No failed units and no def
 | Dell WD19 dock (tested later) | USB hubs and a Logitech receiver work. Ethernet and audio have no driver |
 | `adsp`, `cdsp` | Offline as expected without their firmware |
 
+## Second build: dock, display and sound
+
+`kernel/hardware.txt` now also builds Realtek USB Ethernet, USB audio, the MSM display driver, backlight and the internal audio drivers. It passed the unit and VM unlock tests. The VM exercises none of the new hardware, and the virtual UEFI load test was not repeated. **Not yet tested on the Yoga.** The command line, device tree and initramfs are unchanged, so only `SGL.EFI` differs.
+
+Internal audio also needs DSP firmware, which is not in this build. To recover from a bad kernel, use the files on the `images/sgl-83qr-recovery` branch.
+
 ## Next kernel build
 
 The forced command line has `earlycon=efifb keep_bootcon`, so the EFI boot console stays active and draws kernel messages over the desktop. [Console settings](../host/console/README.md) hide them on the installed system.

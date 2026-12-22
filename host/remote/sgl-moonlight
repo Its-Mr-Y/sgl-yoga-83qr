@@ -1,0 +1,11 @@
+#!/bin/sh
+# Run Alpine's Moonlight as the desktop user, without root.
+# The kernel has no GPU driver, so drawing and video decoding use the CPU.
+a=/opt/alpine
+exec $a/lib/ld-musl-aarch64.so.1 --library-path $a/lib:$a/usr/lib $a/usr/bin/bwrap \
+    --ro-bind $a / --dev-bind /dev /dev --proc /proc --ro-bind /sys /sys --die-with-parent \
+    --bind "$HOME" "$HOME" --tmpfs /tmp --ro-bind /tmp/.X11-unix /tmp/.X11-unix \
+    --ro-bind /etc/resolv.conf /etc/resolv.conf \
+    --setenv PATH /usr/bin:/bin --setenv HOME "$HOME" \
+    --setenv QT_QPA_PLATFORM xcb --setenv QT_QUICK_BACKEND software \
+    /usr/bin/moonlight "$@"

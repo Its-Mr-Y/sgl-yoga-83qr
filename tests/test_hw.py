@@ -21,7 +21,7 @@ class Kernel(unittest.TestCase):
         check = kernel["validate"]
         check(config(), BASE)
         check(config(*kernel["VM"]).replace("CONFIG_CMDLINE_FORCE=y\n", ""), BASE, True)
-        for bad in (config("DRM_MSM"), config("SOUND"), config("MODULES"), config("VIRTIO_BLK"),
+        for bad in (config("ATA"), config("USB_GADGET"), config("MODULES"), config("VIRTIO_BLK"),
                     config() + "CONFIG_X=m\n", config().replace('"x"', '"y"'),
                     config().replace("CONFIG_PCI=y\n", ""), config().replace("CONFIG_USB_STORAGE=y\n", "")):
             with self.assertRaises(ValueError):

@@ -20,8 +20,8 @@ ADD = tuple(s for s in (HERE.parent / "kernel/hardware.txt").read_text().split("
 # Selected or defaulted by the additions. A silent dependency change must stop the build.
 SELECTED = ("SCSI_COMMON", "BT_HCIUART_SERDEV", "BT_QCA", "QCOM_MDT_LOADER", "QCOM_PDR_HELPERS",
             "ARM_SCMI_CPUFREQ")
-# Drivers for the display, GPU and sound need their own trial.
-OFF = ("MODULES", "DRM_MSM", "SOUND", "USB_GADGET", "PCI_ENDPOINT", "SCSI_UFSHCD", "ATA",
+# Loadable modules and hardware this machine lacks or does not need.
+OFF = ("MODULES", "USB_GADGET", "PCI_ENDPOINT", "SCSI_UFSHCD", "ATA",
        "QCOM_QSEECOM", "EFIVAR_FS", "BLK_DEV_MD")
 VM = ("SERIAL_AMBA_PL011", "SERIAL_AMBA_PL011_CONSOLE", "VIRTIO_MENU", "VIRTIO_MMIO", "VIRTIO_BLK",
       "PCI_HOST_GENERIC", "USB_PCI", "USB_XHCI_PCI")

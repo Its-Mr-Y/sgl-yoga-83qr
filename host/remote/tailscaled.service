@@ -1,0 +1,17 @@
+[Unit]
+Description=Tailscale daemon from the Alpine tree
+After=NetworkManager.service
+ConditionPathExists=/opt/alpine/usr/sbin/tailscaled
+
+[Service]
+# Needs /lib/ld-musl-aarch64.so.1, a link to the loader in the Alpine tree.
+Environment=TS_NO_LOGS_NO_SUPPORT=true
+ExecStart=/opt/alpine/usr/sbin/tailscaled --state=/var/lib/tailscale/tailscaled.state --socket=/var/run/tailscale/tailscaled.sock
+ExecStopPost=/opt/alpine/usr/sbin/tailscaled --cleanup
+StateDirectory=tailscale
+StateDirectoryMode=0700
+RuntimeDirectory=tailscale
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

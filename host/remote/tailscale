@@ -1,0 +1,3 @@
+#!/bin/sh
+# Tailscale CLI from the Alpine tree. It is the same binary as the daemon.
+TS_BE_CLI=1 exec /opt/alpine/usr/sbin/tailscaled "$@"
