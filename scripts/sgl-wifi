@@ -1,0 +1,36 @@
+#!/bin/sh
+# Local status by default. Never print SSIDs, addresses, profiles or keys.
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+found=no
+bound=no
+wireless=no
+for dev in /sys/bus/pci/devices/*; do
+    [ -r "$dev/vendor" ] && grep -qx 0x17cb "$dev/vendor" &&
+        grep -qx 0x1107 "$dev/device" || continue
+    found=yes
+    [ -d "$dev/driver" ] && bound=yes
+done
+for phy in /sys/class/ieee80211/*; do
+    [ -d "$phy" ] && wireless=yes
+done
+printf 'SGL Wi-Fi trial | WCN7850 %s | driver bound %s | wireless PHY %s\n' "$found" "$bound" "$wireless"
+if ! systemctl is-active --quiet NetworkManager.service; then
+    echo 'NetworkManager is inactive.'
+    exit 1
+fi
+echo 'NetworkManager active. Hardware and software radio state'
+nmcli -f WIFI-HW,WIFI radio
+nmcli -f TYPE,STATE device status || exit 1
+if [ "$wireless" != yes ]; then
+    echo 'Radio is not ready. Wait 30 seconds and try sgl-wifi again.'
+    exit 1
+fi
+if ! nmcli -t -f TYPE,STATE device status | grep -qx 'wifi:connected'; then
+    echo 'Use nmtui to connect. Keep your password and network name private.'
+    exit 2
+fi
+echo 'Wi-Fi connected.'
+if [ "${1:-}" = check ]; then
+    nslookup example.com >/dev/null 2>&1 || { echo 'DNS lookup failed.'; exit 3; }
+    echo 'DNS lookup passed.'
+fi

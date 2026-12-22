@@ -84,12 +84,14 @@ def scan(path, copy_to=None):
     return records
 
 
-def append(out, records, name, mode, source):
+def append(out, records, name, mode, source, *, uid=0, gid=0):
     require(name not in records, f"duplicate cpio entry: {name}")
+    require(0 <= uid <= 0xffffffff and 0 <= gid <= 0xffffffff, "invalid cpio owner")
     literal = isinstance(source, bytes)
     size = len(source) if literal else regular(source)
-    label = name.encode("ascii") + b"\0"
-    fields = (0x40000000 + len(records), mode, 0, 0, 2 if stat.S_ISDIR(mode) else 1,
+    label = name.encode("utf-8") + b"\0"
+    require(1 < len(label) <= 4096 and b"\0" not in label[:-1], "invalid cpio name")
+    fields = (0x40000000 + len(records), mode, uid, gid, 2 if stat.S_ISDIR(mode) else 1,
               0, size, 0, 0, 0, 0, len(label), 0)
     prefix = b"070701" + b"".join(b"%08x" % n for n in fields) + label
     prefix += bytes(-len(prefix) % 4)

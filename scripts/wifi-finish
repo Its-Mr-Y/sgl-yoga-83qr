@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Allow the firmware download to overlap an ongoing Yocto build. This command
+# queues only the packaging phase and never builds or writes a USB device.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cd "$(dirname "$0")/.."
+cache="$HOME/sgl-83qr-build"
+[[ $EUID != 0 && $(uname -m) == aarch64 && -d $cache/out/v12 ]] ||
+    { echo "Use the original ARM64 Linux build account."; exit 1; }
+mkdir -p work
+exec 8>"$cache/wifi-finish.lock"
+flock -n 8 || { echo "Wi-Fi packaging is already queued."; exit 1; }
+{
+    if [[ -s work/wifi.sha256 ]]; then
+        sha256sum --quiet --strict -c work/wifi.sha256 || exit 1
+    fi
+    python3 -B -u - "$cache/wifi-firmware" <<'PY' || exit 1
+import runpy, sys
+runpy.run_path("scripts/wifi-firmware.py")["fetch"](sys.argv[1])
+PY
+    echo "Waiting for the kernel and Xfce build to release the Linux build cache."
+    flock -w 14400 "$cache/wsl.lock" true || exit 1
+    echo "Checking components before packaging."
+} 2>&1 | tee work/wifi-queue.log
+exec bash scripts/wifi-wsl package

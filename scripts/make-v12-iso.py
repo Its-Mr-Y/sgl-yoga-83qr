@@ -7,9 +7,11 @@ gets the fallback loader, kernel, DTB, initramfs and payload manifest.
 """
 import argparse
 import hashlib
+import io
 import os
 from pathlib import Path
 import runpy
+import stat
 import struct
 import sys
 import uuid
@@ -64,7 +66,19 @@ CANDIDATE_INFO = (
     "SGL is unencrypted. Wi-Fi and cellular are disabled.\r\n"
 ).encode("ascii")
 
+WIFI_INFO = (
+    "Space Grade Linux | 83QR Mahua | Xfce Wi-Fi live trial v1.6\r\n"
+    "RAM only. No installer or NVMe driver. Changes vanish at shutdown.\r\n"
+    "Only PCIe4 is enabled for the Qualcomm WCN7850 Wi-Fi adapter.\r\n"
+).encode("ascii")
+WIFI_INIT = Path(__file__).with_name("wifi-init")
+WIFI_BOARD = "usr/lib/firmware/ath12k/WCN7850/hw2.0/board-2.bin"
+# Pinned v1.3 loader and Mahua DTB with only PCIe5, PCIe6 and their PHYs disabled.
+WIFI_LOADER_SHA = "2996321b1d2749a561e32b020c6efbb2e377347ab936c87c71a3f695edd70715"
+WIFI_DTB_SHA = "ff6ac8d6b315a85c97341ec921985604cf5940ff8c5bb6b89be83a3330d976b4"
+
 METADATA = {
+    "wifi": (b"SGL_WIFI_16", WIFI_INFO),
     "candidate": (b"SGL_DUAL_15", CANDIDATE_INFO),
     "live": (b"SGL_XFCE_LIVE14", LIVE_INFO),
     False: (b"SGL_83QR_V12", INFO),
@@ -143,6 +157,8 @@ def iso9660(end, extents, installer=False):
         title = b"SPACE GRADE LINUX 83QR XFCE LIVE DESKTOP"
     if installer == "candidate":
         title = b"SPACE GRADE LINUX 83QR XFCE DUAL BOOT INSTALLER"
+    if installer == "wifi":
+        title = b"SPACE GRADE LINUX 83QR XFCE WIFI LIVE TRIAL"
     pvd[574:702] = title.ljust(128)
     pvd[813:847] = b"2026122100000000\0" * 2
     pvd[847:881] = b"0000000000000000\0" * 2
@@ -239,6 +255,49 @@ def check_candidate(initrd):
           "expected a v1.5 dual boot installer initramfs")
 
 
+def check_wifi_archive(initrd):
+    """Ensure the live PID 1, networking tools and early firmware are packaged."""
+    archive = runpy.run_path(str(Path(__file__).with_name("installer-archive.py")))
+    try:
+        records = archive["scan"](io.BytesIO(initrd))
+    except (EOFError, OSError, zlib.error) as exc:
+        raise ValueError("invalid Wi-Fi initramfs") from exc
+    forbidden = {"payload", "install-mode", "fs-block-size", "boot-disk", "system.ext4"}
+    check(not any(name.removeprefix("live-root/").partition("/")[0] in forbidden
+                  for name in records), "installer payload in Wi-Fi live archive")
+    executables = ("init", "live-root/usr/bin/nmcli", "live-root/usr/bin/sgl-wifi")
+    for name in (*executables, WIFI_BOARD, "live-root/" + WIFI_BOARD):
+        check(name in records, f"missing Wi-Fi member {name}")
+        head = records[name][0]
+        mode = int(head[14:22], 16)
+        check(stat.S_ISREG(mode) and int(head[54:62], 16) > 0 and
+              (name not in executables or mode & 0o111), f"invalid Wi-Fi member {name}")
+    check(records["init"][1] == sha(WIFI_INIT.read_bytes()), "unexpected Wi-Fi live PID 1")
+    check(records[WIFI_BOARD][1] == records["live-root/" + WIFI_BOARD][1],
+          "Wi-Fi board data differs across roots")
+
+
+def check_wifi(files):
+    """Gate both ISO creation and readback on the storage-disabled trial."""
+    manifest = "".join(f"{sha(files[name])}  {name}\n" for name in media["NAMES"])
+    check(files["SHA256.TXT"] == manifest.encode(), "Wi-Fi manifest mismatch")
+    check(sha(files["EFI/BOOT/BOOTAA64.EFI"]) == WIFI_LOADER_SHA, "unexpected Mahua EFI loader")
+    check(sha(files["YOGA.DTB"]) == WIFI_DTB_SHA, "expected the PCIe4-only Mahua DTB")
+    nodes = audit["nodes"](files["YOGA.DTB"])
+    active = {path for path, node in nodes.items() if "linux,pci-domain" in node
+              and node.get("status", b"okay\0") in (b"okay\0", b"ok\0")}
+    host = "/soc@0/pcie@1bf0000"
+    check(active == {host} and nodes[host]["linux,pci-domain"] == struct.pack(">I", 4)
+          and nodes[host + "/pcie@0/wifi@0"]["compatible"] == b"pci17cb,1107\0"
+          and nodes["/soc@0/phy@1bf6000"]["status"] == b"okay\0", "incorrect PCIe4 Wi-Fi path")
+    wifi = runpy.run_path(str(Path(__file__).with_name("wifi-kernel.py")))
+    kernel = files["SGL.EFI"]
+    v1["check_linux"](kernel)
+    check((wifi["CMD"] + "\0").encode("utf-16le") in kernel, "unexpected Wi-Fi EFI command line")
+    wifi["validate"](wifi["embedded_config"](kernel).decode())
+    check_wifi_archive(files["INITRD.GZ"])
+
+
 def verify(disk, raw, installer=False):
     base, sectors = v1["find_esp"](disk)
     check(base == OFFSET and base + sectors*512 == len(raw), "wrong ESP size")
@@ -253,6 +312,8 @@ def verify(disk, raw, installer=False):
         check(files[path] == read(path), f"ISO/FAT mismatch in {path}")
     if installer == "candidate":
         check_candidate(files["INITRD.GZ"])
+    if installer == "wifi":
+        check_wifi(files)
     audit["audit"](audit["nodes"](files["YOGA.DTB"]))
     return sha(disk)
 
@@ -262,6 +323,8 @@ def build(raw, installer=False):
     files = {n: read(n) for n in PATHS}
     if installer == "candidate":
         check_candidate(files["INITRD.GZ"])
+    if installer == "wifi":
+        check_wifi(files)
     files["README.TXT"] = METADATA[installer][1]
     # Put the ISO file copies after the original ESP so the raw and optical
     # boot paths share the exact tested BPB, FAT chains, offsets and bytes.
@@ -286,6 +349,7 @@ def main():
     parser.add_argument("--verify", action="store_true")
     kind = parser.add_mutually_exclusive_group()
     kind.add_argument("--live", action="store_true")
+    kind.add_argument("--wifi", action="store_true", help="verify and label the v1.6 RAM Wi-Fi trial")
     kind.add_argument("--installer", action="store_true")
     kind.add_argument("--ssd-only", action="store_true", help="use v1.3.1 SSD-only installer metadata")
     kind.add_argument("--candidate", action="store_true",
@@ -295,6 +359,8 @@ def main():
     args = parser.parse_args()
     if args.live:
         args.installer = "live"
+    if args.wifi:
+        args.installer = "wifi"
     if args.ssd_only:
         args.installer = "ssd-only"
     if args.candidate:

@@ -1,0 +1,98 @@
+#!/bin/sh
+# Start a disposable SGL desktop. There is no installation path in this program.
+[ "$$" -eq 1 ] || exit 1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 022
+
+stop() {
+    poweroff -f
+    while :; do sleep 60; done
+}
+
+fail() {
+    echo "SGL-83QR: WIFI-FAIL $1"
+    echo "Press Enter to power off."
+    IFS= read -r response || sleep 15
+    stop
+}
+
+no_disks() {
+    for path in /sys/block/* /sys/class/nvme/*; do
+        [ ! -e "$path" ] || return 1
+    done
+    for bus in /sys/class/pci_bus/*; do
+        [ ! -e "$bus" ] && continue
+        case "${bus##*/}" in 0004:*) ;; *) return 1 ;; esac
+    done
+}
+
+board() {
+    dt=/sys/firmware/devicetree/base
+    compat=$(tr '\000' '\n' < "$dt/compatible") || return 1
+    [ "$compat" = "$(printf 'lenovo,yoga-slim7x-gen11\nqcom,mahua')" ] || return 1
+    set -- "$dt"/cpus/cpu@*
+    [ "$#" -eq 12 ] && grep -qx 83QR /sys/class/dmi/id/product_name || return 1
+    for node in pcie@1bf0000 phy@1bf6000; do
+        [ "$(tr -d '\000' < "$dt/soc@0/$node/status")" = okay ] || return 1
+    done
+    for node in pcie@1b40000 pcie@1c00000 pcie@1b80000 \
+                phy@1b50000 phy@1c06000 phy@1b90000; do
+        [ "$(tr -d '\000' < "$dt/soc@0/$node/status")" = disabled ] || return 1
+    done
+}
+
+ram_root() {
+    while read -r id parent dev subtree target opts rest; do
+        [ "$target" = /newroot ] || continue
+        [ "$subtree" = / ] || return 1
+        case ",$opts," in *,rw,*) ;; *) return 1 ;; esac
+        case "$rest" in *"- tmpfs tmpfs "*) return 0 ;; *) return 1 ;; esac
+    done < /proc/self/mountinfo
+    return 1
+}
+
+mount -t devtmpfs devtmpfs /dev || fail dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc -o ro,nosuid,nodev,noexec proc /proc || fail proc
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys || fail sys
+board || fail board
+no_disks || fail storage
+# Let subsystem warnings stay in the kernel log while the console asks for input.
+param=/sys/module/printk/parameters/ignore_loglevel
+if [ -w "$param" ]; then echo N > "$param" || :; fi
+dmesg -n 3 || :
+echo "SGL-83QR: WIFI-PID1"
+echo "Space Grade Linux | v1.6 Xfce Wi-Fi trial | RAM only"
+echo "Starting the desktop from memory. No installer. Changes vanish at poweroff."
+mkdir /newroot || fail directory
+mount -t tmpfs -o size=4G,mode=0755 tmpfs /newroot || fail tmpfs
+ram_root && no_disks || fail isolation
+cp -a /live-root/. /newroot/ || fail copy
+(cd /newroot && sha256sum -c /live-checksums) || fail payload
+grep -qx 'ID=sgl' /newroot/usr/lib/os-release || fail distro
+[ -x /newroot/usr/bin/startxfce4 ] && [ -x /newroot/usr/lib/systemd/systemd ] || fail system
+[ -x /newroot/usr/bin/sgl-wifi ] && [ -x /newroot/usr/bin/nmcli ] || fail wireless
+seen=no
+for dev in /sys/bus/pci/devices/*; do
+    [ -e "$dev/vendor" ] && grep -qx 0x17cb "$dev/vendor" &&
+        grep -qx 0x1107 "$dev/device" && seen=yes
+done
+echo "SGL-83QR: WIFI-RAM-PASS"
+echo "WCN7850 detected so far: $seen. In Xfce, open Terminal and run sgl-wifi."
+echo "Press Enter to create a temporary login, or P then Enter to power off."
+IFS= read -r choice && [ -z "$choice" ] || stop
+mount --bind /dev /newroot/dev && mount -t proc proc /newroot/proc || fail chroot
+[ -c /dev/tty1 ] && grep -qx /usr/bin/bash /newroot/etc/shells || fail login
+chroot /newroot /usr/sbin/useradd -m -s /usr/bin/bash yoga || fail account
+echo "Choose a throwaway password for user yoga. Nothing appears while you type."
+# Let the password utility open a controlling tty even when PID 1 uses /dev/console.
+until setsid cttyhack chroot /newroot /usr/bin/passwd yoga </dev/tty1 >/dev/tty1 2>&1; do
+    echo "Password setup failed. Press Enter to retry, P then Enter to shut down."
+    IFS= read -r again && [ -z "$again" ] || stop
+done
+umount /newroot/proc && umount /newroot/dev || fail unmount
+ram_root && no_disks || fail recheck
+echo "SGL-83QR: WIFI-XFCE   Log in as yoga with your temporary password."
+umount /sys && umount /proc || fail teardown
+mount -o move /dev /newroot/dev || fail move
+exec switch_root /newroot /sbin/init
