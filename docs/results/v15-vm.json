@@ -1,0 +1,19 @@
+{
+  "date": "2026-12-21",
+  "source": "6ef02f0d75a1875b67bd38cf0bfca6b7e8a7ac2f",
+  "iso_sha256": "d16ecca8a556b3e4aa1ed116ffaae887b1878cd83f0d28415fc09d6c13969e49",
+  "scope": "ARM64 QEMU virt, isolated 16 GiB raw file, simulated Windows layout",
+  "guards_passed": 6,
+  "vm_install": "pass",
+  "vm_disk_graphical_login": "pass",
+  "unchanged_outside_p5_after_install": true,
+  "unchanged_outside_p5_after_boot": true,
+  "bytes_checked_outside_p5": 8589934592,
+  "untested": [
+    "physical NVMe writes",
+    "hardware login from SSD",
+    "firmware boot menu",
+    "Windows boot",
+    "onboard Wi-Fi"
+  ]
+}

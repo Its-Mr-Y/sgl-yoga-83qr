@@ -1,12 +1,12 @@
 # Space Grade Linux 0.1 with Xfce alongside Windows
 
-The v1.5 dual-boot candidate targets the owner's **12-core 83QR and its current partition layout only**. It is experimental and unencrypted. The local image contains the installer and a separate boot-only payload. [Build measurements](results/v15-build.json) identify the files. Source revision `6ef02f0d75a1875b67bd38cf0bfca6b7e8a7ac2f` produced the image.
+The v1.5 dual-boot candidate targets the owner's **12-core 83QR and its current partition layout only**. It is experimental and unencrypted. The [archived image](https://github.com/Its-Mr-Y/sgl-yoga-83qr/tree/images/sgl-83qr-v1.5-xfce-dual) contains the installer and a separate boot-only payload. [Build measurements](results/v15-build.json) identify the files. Source revision `6ef02f0d75a1875b67bd38cf0bfca6b7e8a7ac2f` produced the image.
 
 **Do not use v1.3 or v1.3.1 for dual boot.** Those installers replace the whole drive. v1.4 runs in RAM.
 
 ## Validation so far
 
-The builder verified 4,920 Xfce filesystem entries, both compressed archives, the matching PCIe5-only DTB, kernel, EFI loader, FAT32 contents, GPT and El Torito boot entry. The Windows test run passed 103 tests and skipped 27. Reconstructing the 238 MiB ISO from the 16 raw parts yielded SHA-256 `d16ecca8a556b3e4aa1ed116ffaae887b1878cd83f0d28415fc09d6c13969e49`. The earlier hardware trials cover RAM Xfce and SSD detection separately. Physical dual boot, EFI registration and persistent login are untested. The isolated dual-boot VM trial has no verified result yet.
+The builder verified 4,920 Xfce filesystem entries, both compressed archives, the matching PCIe5-only DTB, kernel, EFI loader, FAT32 contents, GPT and El Torito boot entry. The Windows test run passed 103 tests and skipped 27. Reconstructing the 238 MiB ISO from the 16 raw parts yielded SHA-256 `d16ecca8a556b3e4aa1ed116ffaae887b1878cd83f0d28415fc09d6c13969e49`. The earlier hardware trials cover RAM Xfce and SSD detection separately. Physical dual boot, EFI registration and persistent login are untested. On December 21, 2026 the ARM64 VM rehearsal passed the six guard tests, the install and a second boot to the graphical login screen. The test used a separate virtual kernel and a private disk file. The eight GiB outside the VM's fifth partition had the same SHA-256 before installation, after installation and after boot. No real Windows partition or firmware was involved. The VM uses an 8 GiB p5 after its mock recovery partition. The Yoga will use a 128 GiB p5 physically before Recovery. Recheck all actual GPT entries and geometry before using the installer. See the [VM results](results/v15-vm.json).
 
 ## Physical storage plan
 
@@ -44,7 +44,7 @@ The Windows partition is to the **left** of SGL. Removing it later does not exte
 
 ## Reproduce the image
 
-Once the separate archive is published and checked, run the following from a fresh checkout of the image archive branch.
+Run the following from the root of a fresh checkout of the [image archive branch](https://github.com/Its-Mr-Y/sgl-yoga-83qr/tree/images/sgl-83qr-v1.5-xfce-dual).
 
 ```sh
 python3 scripts/restore-installer.py --candidate

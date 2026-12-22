@@ -1,6 +1,6 @@
 # Space Grade Linux for Yoga Slim 7x Gen 11 (83QR)
 
-**[v1.5 dual boot with Windows](docs/DUAL-BOOT.md)** targets a dedicated 128 GiB SGL partition in the existing gap. The internal firmware boot entry is a separate step. See the [build report](docs/results/v15-build.json). The earlier v1.3 installers erase the entire SSD. Do not use them for dual boot.
+**[v1.5 dual boot with Windows](docs/DUAL-BOOT.md)** targets a dedicated 128 GiB SGL partition in the existing gap. The internal firmware boot entry is a separate step. The [ARM64 installation rehearsal](docs/results/v15-vm.json) reached graphical login with every byte outside the test partition preserved. [Image archive](https://github.com/Its-Mr-Y/sgl-yoga-83qr/tree/images/sgl-83qr-v1.5-xfce-dual) and [build report](docs/results/v15-build.json). The earlier v1.3 installers erase the entire SSD. Do not use them for dual boot.
 
 **[v1.4 live Xfce](docs/LIVE-XFCE.md)** reached a working Space Grade Linux desktop on the physical 12-core Yoga. The [RAM-only archive](https://github.com/Its-Mr-Y/sgl-yoga-83qr/tree/images/sgl-83qr-v1.4-xfce-live) remains available.
 
