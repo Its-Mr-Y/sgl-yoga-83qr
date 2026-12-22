@@ -46,14 +46,23 @@ First boot, checked about four minutes after startup. No failed units and no def
 | Item | Result |
 | --- | --- |
 | Encrypted unlock, desktop, Wi-Fi interface | Works |
-| Battery | Works while discharging: charge, power, temperature, cycle count. Charger detection not tested |
+| Battery | Works while discharging: charge, power, temperature, cycle count. Charging was later detected, at about 35 W |
 | CPU frequency scaling | Works. Both clusters reached their maximum (3.42 and 4.03 GHz) under a short load |
 | Bluetooth | Controller starts, loads firmware early and again from the installed root, and powers on. A scan returned no devices, which is inconclusive. Pairing not tested |
-| Third USB controller | Starts. No device was plugged into it |
-| USB storage | Drivers registered. No drive was attached |
-| Hardware clock | Runs but reads 1970, because it is read-only and no offset is stored. SGL has no NTP client, so the system started at May 29, 2025. [Time sync](../host/time-sync/README.md) was added afterwards |
+| Third USB controller | Works. A later test read from a USB stick behind a hub |
+| USB storage | Works. A later test detected a 16 GB stick and read 64 MB from it |
+| Hardware clock | Runs but reads 1970, because it is read-only and no offset is stored. SGL has no NTP client, so the system started at May 29, 2025. [Time sync](../host/time-sync/README.md) was added afterwards, and a restart confirmed that it restores the date |
 | USB-C status (UCSI) | **Fails:** `PPM init failed`. No Type-C ports are reported |
+| Dell WD19 dock (tested later) | USB hubs and a Logitech receiver work. Ethernet and audio have no driver |
 | `adsp`, `cdsp` | Offline as expected without their firmware |
+
+## Next kernel build
+
+The forced command line has `earlycon=efifb keep_bootcon`, so the EFI boot console stays active and draws kernel messages over the desktop. [Console settings](../host/console/README.md) hide them on the installed system.
+
+- Drop `earlycon=efifb` and `keep_bootcon` from the normal boot.
+- Keep them in a separate debug build.
+- Before installing the normal build, check that the unlock prompt still appears without them.
 
 ## Before installing
 

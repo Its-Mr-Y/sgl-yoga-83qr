@@ -1,0 +1,43 @@
+#!/bin/bash
+# Show new serious kernel messages (error level or worse) as one notification bubble.
+# At most one bubble per gap. Later messages replace it and are counted.
+shopt -u patsub_replacement 2>/dev/null
+input=${SGL_KERRORS_INPUT:-/dev/kmsg}
+gap=${SGL_KERRORS_GAP:-60}
+read -r up _ < /proc/uptime
+since=${SGL_KERRORS_SINCE:-$((${up%.*} * 1000000))}
+ignore='device has no listeners|Failed to create device link|request_firmware failed|PPM init failed'
+id= text= count=0 next=0
+
+show() {
+    local body=$text new
+    body=${body//&/&amp;}
+    body=${body//</&lt;}
+    body=${body//>/&gt;}
+    [ "$count" -gt 1 ] && body="$body
+($((count - 1)) more, see dmesg)"
+    next=$((SECONDS + gap))
+    # On failure the message stays pending and is tried again after the gap.
+    new=$(notify-send -a 'Kernel' -i dialog-warning -t 10000 -p ${id:+-r "$id"} \
+        'Kernel error' "$body") || return 0
+    id=$new count=0
+}
+
+exec 3< <(exec cat "$input")
+while :; do
+    if IFS= read -r -t 5 line <&3; then
+        # Record: priority,sequence,microseconds,flags;message
+        # Priorities 0-3 are kernel messages at error level or worse.
+        if [[ $line =~ ^[0-3],[0-9]+,([0-9]+),[^\;]*\;(.*)$ ]]; then
+            stamp=${BASH_REMATCH[1]} message=${BASH_REMATCH[2]}
+            if [ "$stamp" -ge "$since" ] && ! [[ $message =~ $ignore ]]; then
+                text=${message:0:200} count=$((count + 1))
+            fi
+        fi
+    elif [ $? -le 128 ]; then
+        break   # end of input, not a timeout
+    fi
+    if [ "$count" -gt 0 ] && [ "$SECONDS" -ge "$next" ]; then show; fi
+done
+# /dev/kmsg never ends. Fail so that systemd restarts the reader.
+[ "$input" != /dev/kmsg ]

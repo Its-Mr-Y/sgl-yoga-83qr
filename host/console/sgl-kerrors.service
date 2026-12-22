@@ -1,0 +1,10 @@
+[Unit]
+Description=Notification bubbles for serious kernel errors
+
+[Service]
+ExecStart=/usr/local/bin/sgl-kerrors
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
