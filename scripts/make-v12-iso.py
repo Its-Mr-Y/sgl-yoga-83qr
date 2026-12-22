@@ -85,7 +85,16 @@ FULL_INFO = (
     "No automatic installation. Use P at the menu to shut down without writing.\r\n"
 ).encode("ascii")
 
+LUKS_INFO = (
+    "Space Grade Linux | Yoga 83QR | Xfce | LUKS2 installer v1.8\r\n"
+    "T tests encryption in RAM with the internal SSD read-only.\r\n"
+    "WARNING. Installation erases ALL partitions including Windows and recovery.\r\n"
+    "Encrypted Linux root and home. Unencrypted EFI boot partition.\r\n"
+    "A disk passphrase is required to boot. Keep recovery media off the Yoga.\r\n"
+).encode("ascii")
+
 METADATA = {
+    "luks": (b"SGL_LUKS_18", LUKS_INFO),
     "full": (b"SGL_FULL_17", FULL_INFO),
     "wifi": (b"SGL_WIFI_16", WIFI_INFO),
     "candidate": (b"SGL_DUAL_15", CANDIDATE_INFO),
@@ -170,6 +179,8 @@ def iso9660(end, extents, installer=False):
         title = b"SPACE GRADE LINUX 83QR XFCE WIFI LIVE TRIAL"
     if installer == "full":
         title = b"SPACE GRADE LINUX 83QR XFCE FULL DISK INSTALLER"
+    if installer == "luks":
+        title = b"SPACE GRADE LINUX 83QR XFCE LUKS2 INSTALLER"
     pvd[574:702] = title.ljust(128)
     pvd[813:847] = b"2026122100000000\0" * 2
     pvd[847:881] = b"0000000000000000\0" * 2
@@ -361,6 +372,8 @@ def verify(disk, raw, installer=False):
         check_wifi(files)
     if installer == "full":
         check_full(files)
+    if installer == "luks":
+        runpy.run_path(str(Path(__file__).with_name("luks-archive.py")))["check_media"](files)
     audit["audit"](audit["nodes"](files["YOGA.DTB"]))
     return sha(disk)
 
@@ -374,6 +387,8 @@ def build(raw, installer=False):
         check_wifi(files)
     if installer == "full":
         check_full(files)
+    if installer == "luks":
+        runpy.run_path(str(Path(__file__).with_name("luks-archive.py")))["check_media"](files)
     files["README.TXT"] = METADATA[installer][1]
     # Put the ISO file copies after the original ESP so the raw and optical
     # boot paths share the exact tested BPB, FAT chains, offsets and bytes.
@@ -400,6 +415,7 @@ def main():
     kind.add_argument("--live", action="store_true")
     kind.add_argument("--wifi", action="store_true", help="verify and label the v1.6 RAM Wi-Fi trial")
     kind.add_argument("--full", action="store_true", help="v1.7 whole SSD installation, erases Windows")
+    kind.add_argument("--luks", action="store_true", help="v1.8 LUKS2 installer with RAM test")
     kind.add_argument("--installer", action="store_true")
     kind.add_argument("--ssd-only", action="store_true", help="use v1.3.1 SSD-only installer metadata")
     kind.add_argument("--candidate", action="store_true",
@@ -413,6 +429,8 @@ def main():
         args.installer = "wifi"
     if args.full:
         args.installer = "full"
+    if args.luks:
+        args.installer = "luks"
     if args.ssd_only:
         args.installer = "ssd-only"
     if args.candidate:

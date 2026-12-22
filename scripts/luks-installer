@@ -1,0 +1,216 @@
+#!/bin/sh
+# v1.8 encrypted installer template. The builder inserts the shared hardware guards.
+[ "$$" -eq 1 ] || exit 1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 022
+sys=/sys
+proc=/proc
+mode=unknown
+writing=no
+full=yes
+opened=no
+
+# INSERT SHARED FUNCTIONS
+
+fail() {
+    echo "SGL-83QR: INSTALL-FAIL $1"
+    if [ "$writing" = yes ]; then
+        echo "Installation incomplete. Keep recovery media available."
+        for path in /target/proc /target/dev /target /esp; do
+            umount "$path" 2>/dev/null || :
+        done
+    else
+        echo "Stopped before writing to the SSD."
+    fi
+    if [ "$opened" = yes ]; then cryptsetup close sglroot || :; fi
+    if [ "$mode" != vm ]; then
+        echo "Press Enter to power off."
+        IFS= read -r answer || sleep 10
+    fi
+    stop
+}
+
+# The shell never reads a disk passphrase. cryptsetup gets a controlling
+# terminal, with input echo disabled even before it draws the first prompt.
+prompt() {
+    previous=$(stty -g < "$terminal") || return 1
+    stty -echo -echonl < "$terminal" || return 1
+    setsid cttyhack cryptsetup "$@" < "$terminal" > "$terminal" 2>&1
+    rc=$?
+    stty "$previous" < "$terminal" || return 1
+    return "$rc"
+}
+
+format_and_open() {
+    [ ! -e /dev/mapper/sglroot ] && [ ! -L /dev/mapper/sglroot ] || return 1
+    case "$writing:$1" in
+        no:/luks-trial/volume) [ -f "$1" ] && [ ! -L "$1" ] || return 1 ;;
+        yes:/dev/nvme0n1p2|yes:/dev/vda2)
+            [ "$1" = "/dev/$rootpart" ] && check_partitions || return 1 ;;
+        *) return 1 ;;
+    esac
+    echo "Enter your disk passphrase twice, then again to unlock. Input is hidden."
+    prompt luksFormat --type luks2 --cipher aes-xts-plain64 --key-size 512 --sector-size 512 \
+        --pbkdf argon2id --pbkdf-memory 262144 --pbkdf-parallel 2 --hash sha256 \
+        --batch-mode --verify-passphrase "$1" || return 1
+    cryptsetup isLuks --type luks2 "$1" || return 1
+    prompt open --type luks2 --tries 3 "$1" sglroot || return 1
+    opened=yes
+    confirm_mapping "$1"
+}
+
+confirm_mapping() {
+    set -- "$1" "$sys"/block/dm-*
+    [ "$#" -eq 2 ] && [ -d "$2" ] || return 1
+    mapped=$2
+    dm=${mapped##*/}
+    match_node "$dm" && grep -qx sglroot "$mapped/dm/name" &&
+        grep -q '^CRYPT-LUKS2-' "$mapped/dm/uuid" &&
+        grep -qx 0 "$mapped/dm/suspended" && grep -qx 0 "$mapped/ro" || return 1
+    set -- "$1" "$mapped"/slaves/*
+    [ "$#" -eq 2 ] && [ -d "$2" ] || return 1
+    if [ "$writing" = yes ]; then
+        [ "$1" = "/dev/$rootpart" ] && [ "${2##*/}" = "$rootpart" ] &&
+            [ "$(readlink -f "$2")" = "$(readlink -f "$node/$rootpart")" ] &&
+            [ "$(cat "$2/dev")" = "$rootdev" ] && [ "$(cat "$node/diskseq")" = "$sequence" ] &&
+            match_node "$rootpart" && [ "$(blockdev --getsize64 "/dev/$dm")" -ge "$rootbytes" ] || return 1
+    else
+        [ "$1" = /luks-trial/volume ] && grep -qx /luks-trial/volume "$2/loop/backing_file" || return 1
+    fi
+    target="/dev/$dm"
+}
+
+close_mapping() {
+    sync
+    cryptsetup close sglroot || return 1
+    opened=no
+    [ ! -e "$mapped" ] && [ ! -e /dev/mapper/sglroot ]
+}
+
+ram_trial() {
+    # Always ends in poweroff. The trial cannot return to the write path.
+    [ "$writing" = no ] && [ "$(blockdev --getro "$disk")" = 1 ] || fail trial-guard
+    echo "SGL-83QR: LUKS-TRIAL"
+    echo "RAM test only. Use a disposable test phrase. Nothing will be saved."
+    umask 077
+    mkdir /luks-trial && mount -t tmpfs -o size=96M,mode=0700 tmpfs /luks-trial || fail trial-tmpfs
+    grep -q ' /luks-trial tmpfs ' /proc/mounts || fail trial-mount
+    dd if=/dev/zero of=/luks-trial/volume bs=1M count=64 || fail trial-allocate
+    format_and_open /luks-trial/volume || fail trial-cryptsetup
+    printf '%s\n' 'SGL RAM test' > /luks-trial/check || fail trial-file
+    dd if=/luks-trial/check of="$target" bs=512 conv=fsync || fail trial-write
+    dd if="$target" of=/luks-trial/verify bs=1 count=13 || fail trial-read
+    cmp /luks-trial/check /luks-trial/verify && close_mapping || fail trial-readback
+    umount /luks-trial && [ "$(blockdev --getro "$disk")" = 1 ] || fail trial-finish
+    echo "SGL-83QR: LUKS-TRIAL-PASS"
+    if [ "$mode" = yoga ]; then
+        echo "RAM encryption and unlock succeeded. SSD remained read-only. Enter powers off."
+        IFS= read -r response || sleep 10
+    fi
+    stop
+}
+
+consent() {
+    [ "$mode" = yoga ] || return 1
+    login=yoga
+    while :; do
+        echo
+        echo "SGL 83QR v1.8 | Xfce | LUKS2 encrypted root | FULL SSD"
+        radio_status
+        echo "Internal SSD  $model  $((blocks / 2097152)) GiB  $disk"
+        lsblk --bytes --output NAME,SIZE,TYPE,FSTYPE,RO "$disk" || return 1
+        echo "T  Test encryption in RAM and shut down. SSD stays read-only."
+        echo "P  Power off. Enter refreshes this screen."
+        echo "I  Erase the ENTIRE SSD and install. Deletes Windows, WSL and recovery."
+        IFS= read -r choice || return 1
+        case "$choice" in
+            t|T) ram_trial; return 1 ;;
+            p|P) stop; return 1 ;;
+            i|I) break ;;
+        esac
+    done
+    echo "Every partition will be lost, including the 128 GiB reservation."
+    echo "The root and home directories use LUKS2. The EFI boot partition is unencrypted."
+    echo "This does not securely erase previous data. Internal boot may fail."
+    echo "Use AC power, verified off-device backups and independent recovery media."
+    echo "You need a strong, unique disk passphrase at every boot. Early input uses US keys."
+    echo "Keep a private copy off this device. Losing the phrase can lock you out permanently."
+    echo "Type BACKUPS READY to proceed. Anything else cancels."
+    IFS= read -r reply && [ "$reply" = 'BACKUPS READY' ] || return 1
+    token=$(cat "$proc/sys/kernel/random/uuid") || return 1
+    token=${token%%-*}
+    [ "${#token}" -eq 8 ] || return 1
+    echo "FINAL WARNING. Erase $model on $disk and replace Windows with encrypted SGL?"
+    echo "Type exactly  ERASE $drive $token"
+    IFS= read -r reply && [ "$reply" = "ERASE $drive $token" ]
+}
+
+install_encrypted() {
+    [ "$writing" = yes ] || return 1
+    echo "SGL-83QR: LUKS-FORMAT"
+    format_and_open "/dev/$rootpart" || return 1
+    echo "Copying and verifying the desktop through the encrypted mapping."
+    dd if=/payload/system.ext4 of="$target" bs=4M conv=fsync || return 1
+    digest=$(dd if="$target" bs=1024 count="$((rootbytes/1024))" | sha256sum) || return 1
+    [ "${digest%% *}" = "$rootsha" ] || return 1
+    e2fsck -fp "$target" || [ "$?" = 1 ] || return 1
+    resize2fs "$target" || return 1
+    mkdir -p /target /esp && mount -t ext4 -o rw "$target" /target || return 1
+    grep -qx 'ID=sgl' /target/usr/lib/os-release && [ -x /target/usr/bin/xfce4-session ] || return 1
+    verify_wifi && configure_display && configure_account || return 1
+    echo SGL83QR-v18-luks > /target/etc/sgl-83qr-installed || return 1
+    sync && umount /target && e2fsck -fn "$target" || return 1
+    close_mapping && check_partitions && cryptsetup isLuks --type luks2 "/dev/$rootpart" || return 1
+    echo "SGL-83QR: LUKS-ROOT-VERIFIED"
+    install_esp
+}
+
+main() {
+    mount -t devtmpfs devtmpfs /dev || fail dev
+    exec </dev/console >/dev/console 2>&1
+    mount -t proc -o nosuid,nodev,noexec proc /proc || fail proc
+    mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys || fail sysfs
+    mode=$(cat /install-mode) || fail mode
+    printf 'luks-v18\n' | cmp -s - /sgl-luks-v18 || fail profile
+    board || fail board
+    echo "SGL-83QR: INSTALLER-PID1"
+    for tool in sfdisk blkid blockdev lsblk mkfs.vfat dd e2fsck resize2fs sha256sum cmp \
+                chroot rm setsid cttyhack stty cryptsetup; do
+        command -v "$tool" >/dev/null || fail "missing $tool"
+    done
+    mkdir -p /run/cryptsetup && [ -c /dev/mapper/control ] && [ -c /dev/loop-control ] || fail mapper
+    terminal=/dev/tty1
+    if [ "$mode" = vm ]; then terminal=/dev/ttyAMA0; fi
+    [ -c "$terminal" ] && [ ! -L "$terminal" ] && stty -g < "$terminal" >/dev/null || fail terminal
+    echo 1 > /proc/sys/kernel/printk || fail console
+    verify_payload || fail payload
+    rootbytes=$(stat -c %s /payload/system.ext4) || fail size
+    fsblock=$(cat /fs-block-size) && [ "$fsblock" = 4096 ] || fail filesystem
+    [ "$rootbytes" -gt 0 ] && [ "$((rootbytes%4096))" = 0 ] || fail size
+    digest=$(sha256sum /payload/system.ext4) || fail hash
+    rootsha=${digest%% *}
+    n=0
+    until select_disk; do
+        [ "$n" -lt 30 ] || fail "No unique, idle and supported SSD."
+        n=$((n+1))
+        sleep 1
+    done
+    echo "SGL-83QR: INSTALLER-READY"
+    if [ "$mode" = vm ] && grep -qw sgl_virt_luks_trial /proc/cmdline; then
+        blockdev --setro "$disk" || fail trial
+        ram_trial
+        fail trial-return
+    fi
+    authorize || fail "Target confirmation or disk check"
+    writing=yes
+    partition || fail partition
+    install_encrypted || fail installation
+    echo "SGL-83QR: INSTALL-PASS"
+    if [ "$mode" = yoga ]; then
+        echo "Installation complete. Press Enter to shut down, then remove the USB."
+        IFS= read -r answer || sleep 10
+    fi
+    stop
+}
+
+main
