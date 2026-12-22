@@ -140,6 +140,22 @@ match_node() { [ "$(cat "$2/dev")" = "$(cat "$dev/$1")" ]; }
         self.put(self.part, {"start": 2099200, "uevent": "PARTNAME=OTHER"})
         self.check("detect_board && select_partition", 1)
 
+    def test_usb_drives_do_not_block_boot(self):
+        self.disk()
+        stick = self.base / "xhci-hcd.1.auto/usb1/1-1/1-1:1.0/host0/target0:0:0/0:0:0:0/block/sda"
+        self.put(stick, {"dev": "8:0", "removable": 1})
+        (self.disks / "sda").symlink_to(stick)
+        go = "detect_board && wait_for_partition && original=$identity && "
+        self.assertEqual(self.check(go + 'echo "$part"'), "vda2")
+        self.mapper()
+        self.check("detect_board && select_partition && original=$identity && mapping")
+        # A second internal drive is still refused.
+        other = self.base / "virtio1/block/vdb"
+        self.put(other, {"dev": "253:16"})
+        (self.disks / "vdb").symlink_to(other)
+        self.check("sleep() { return 1; }; detect_board && wait_for_partition", 1)
+        self.check("detect_board && select_partition && original=$identity && mapping", 1)
+
     def test_yoga_topology(self):
         self.cmdline.write_text("console=tty0")
         (self.dt / "compatible").write_bytes(b"lenovo,yoga-slim7x-gen11\0qcom,mahua\0")

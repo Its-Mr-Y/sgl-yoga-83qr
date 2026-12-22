@@ -1,0 +1,20 @@
+{
+  "sha256": {
+    "SGL.EFI": "1fa5d7dd385d20276fe65aa67911854777ede9961160313a09b78cc969c7eb0b",
+    "YOGA.DTB": "f84ca9ec99cedb7d4e345adad3512e00d4c257b08d514291d4703400ed3ce6b5",
+    "INITRD.GZ": "f3947075f717da33512ebc5832d237b755cfe438c598034ee79cf5e93b8b95cf",
+    "hw.config": "aec61cd1bf109418be7ca50f4c9161738c1a33ba29122cae49794426c2eeb63e",
+    "virtual-Image": "2692394a3d46ff4e3c556199f262658d3dccce89e9eb875e4b622a96f4944dba"
+  },
+  "compiler": "gcc 15.2.0 (Alpine)",
+  "linux_firmware": "e08b01ffbcfea57ec1ce97ed20f11520cc09a906",
+  "tests": {
+    "vm_v18_unlock_with_usb": "fails as expected",
+    "vm_unlock_with_usb": "pass",
+    "vm_usb_storage_read": "pass",
+    "vm_uas_read": "pass",
+    "vm_unlock_without_usb": "pass",
+    "efi_stub": "pass"
+  },
+  "hardware": "untested"
+}

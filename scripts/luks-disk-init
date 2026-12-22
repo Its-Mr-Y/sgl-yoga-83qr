@@ -106,6 +106,16 @@ select_partition() {
     identity="$route/$seq/$(cat "$node/dev")/$partno/$size"
 }
 
+# USB drives may be attached at boot. They are never selected, so do not count them.
+fixed_disks() {
+    found=0
+    for entry in "$sys"/block/*; do
+        case "$(readlink -f "$entry")" in */usb[0-9]*/*) continue ;; esac
+        found=$((found + 1))
+    done
+    [ "$found" -eq "$1" ]
+}
+
 wait_for_partition() {
     seconds=0
     until select_partition; do
@@ -113,16 +123,14 @@ wait_for_partition() {
         sleep 1 || return 1
         seconds=$((seconds + 1))
     done
-    set -- "$sys"/block/*
-    [ "$#" -eq 1 ] && [ "$1" = "$node" ] || return 1
+    fixed_disks 1 || return 1
     set -- "$node/$part"/holders/*
     [ ! -e "$1" ] && [ ! -e "$dev/mapper/sglroot" ] && [ ! -L "$dev/mapper/sglroot" ]
 }
 
 mapping() {
     select_partition && [ "$identity" = "$original" ] || return 1
-    set -- "$sys"/block/*
-    [ "$#" -eq 2 ] || return 1
+    fixed_disks 2 || return 1
     set -- "$sys"/block/dm-*
     [ "$#" -eq 1 ] && [ -d "$1/dm" ] || return 1
     mapped=$1
