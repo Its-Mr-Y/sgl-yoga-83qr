@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Build only in the existing Linux cache. No access to physical media.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+src=$(cd "$(dirname "$0")/.." && pwd -P)
+dest="$src/work"
+export SGL_WORK_DIR="$HOME/sgl-83qr-build"
+export KAS_WORK_DIR="$SGL_WORK_DIR" KAS_BUILD_DIR="$SGL_WORK_DIR/build"
+export SGL_JOBS=6 SGL_BB_TASKS=3
+stage=${1:-all}
+case "$stage" in
+    kernel|components|package|all) [[ $# -le 1 ]] || exit 2 ;;
+    *) echo "Use kernel, components, package or all"; exit 2 ;;
+esac
+[[ $EUID != 0 && $(uname -m) == aarch64 && -d $SGL_WORK_DIR/out/v12 &&
+   $(findmnt -n -o FSTYPE -T "$SGL_WORK_DIR") == ext4 ]] ||
+    { echo "Use the original ARM64 Linux user with the v1.3 build cache."; exit 1; }
+exec 9>"$SGL_WORK_DIR/wsl.lock"
+flock -n 9 || { echo "Another build is active."; exit 1; }
+mkdir -p "$dest"
+exec 3>&1 4>&2
+exec > >(tee "$dest/wifi-$stage.log") 2>&1
+logpid=$!
+trap 'rc=$?; echo "Wi-Fi $stage finished with exit $rc"; exec 1>&3 2>&4; wait "$logpid" || :' EXIT
+export LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8
+source "$SGL_WORK_DIR/venv/bin/activate"
+checkout=$(mktemp -d "$HOME/sgl-wifi.XXXXXXXX")
+cd "$src"
+if [[ -f $dest/wifi.sha256 ]]; then
+    revision=$(<"$dest/WIFI_COMMIT")
+    python3 -B - "$dest/wifi.sha256" "$checkout" <<'PY'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[2])
+for row in pathlib.Path(sys.argv[1]).read_text().splitlines():
+    want, name = row.split("  ", 1)
+    src = pathlib.Path(name)
+    if (not src.parts or src.parts[0] not in ("scripts", "tests", "kernel", "hardware", "kas",
+            "meta-sgl-lenovo-glymur", "docs", "efi") or ".." in src.parts or src.is_absolute()
+            or not src.resolve().is_relative_to(pathlib.Path.cwd())):
+        raise SystemExit("Unexpected input " + name)
+    data = src.read_bytes()
+    if hashlib.sha256(data).hexdigest() != want:
+        raise SystemExit("Source mismatch " + name)
+    dst = root / name
+    dst.parent.mkdir(exist_ok=True, parents=True)
+    with dst.open("xb") as output:
+        output.write(data)
+    if data.startswith(b"#!"):
+        dst.chmod(0o755)
+PY
+else
+    [[ -z $(git status --porcelain) ]] || { echo "Use a clean checkout."; exit 1; }
+    revision=$(git rev-parse HEAD)
+    git archive HEAD -- scripts tests kernel kas hardware meta-sgl-lenovo-glymur docs/results efi |
+        tar -xf - -C "$checkout"
+fi
+[[ $revision =~ ^[0-9a-f]{40}$ ]] || exit 1
+export SGL_SOURCE_COMMIT=$revision
+cd "$checkout"
+git init -q
+git add .
+git -c user.name='Local SGL build' -c user.email=build@localhost commit -qm "SGL $revision"
+echo "Wi-Fi $stage from $revision"
+bash scripts/sgl fetch
+bash scripts/sgl check
+python3 -B -m unittest discover -s tests -p 'test_wifi*.py'
+if [[ -f scripts/wifi-init ]]; then
+    sh -n scripts/wifi-init
+    sh -n scripts/sgl-wifi
+fi
+if [[ $stage != package ]]; then
+    python3 -B -u scripts/wifi-components.py "$stage"
+fi
+if [[ $stage == package || $stage == all ]]; then
+    python3 -B -u scripts/build-wifi.py "$dest"
+fi

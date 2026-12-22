@@ -1,0 +1,23 @@
+# Separate Xfce root for wireless bring-up. The offline installer stays unchanged.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-desktop.yml
+
+target:
+  - sgl-yoga-wifi
+
+local_conf_header:
+  yoga_wifi: |
+    # Set both image types before the inherited core image class is parsed.
+    IMAGE_FSTYPES:pn-sgl-yoga-wifi = "ext4 tar.gz"
+    DISTRO_FEATURES:append = " wifi polkit"
+    # Give active local sessions the normal NetworkManager policy via logind.
+    # Use the lightweight JavaScript engine for polkit's rules.
+    PACKAGECONFIG:remove:pn-polkit = "mozjs"
+    PACKAGECONFIG:append:pn-polkit = " duktape"
+    # The system profile omits networkd and resolved. NetworkManager owns DHCP
+    # and the resolv.conf alternative. D-Bus activates wpa_supplicant on demand.
+    PACKAGECONFIG:pn-networkmanager = "readline gnutls nmcli nmtui systemd wifi man-resolv-conf polkit"
+    NETWORKMANAGER_DHCP_DEFAULT:pn-networkmanager = "internal"
+    NETWORKMANAGER_DNS_RC_MANAGER_DEFAULT:pn-networkmanager = "symlink"
