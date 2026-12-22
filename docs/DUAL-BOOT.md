@@ -6,7 +6,7 @@ The v1.5 dual-boot candidate targets the owner's **12-core 83QR and its current 
 
 ## Validation so far
 
-The builder verified 4,920 Xfce filesystem entries, both compressed archives, the matching PCIe5-only DTB, kernel, EFI loader, FAT32 contents, GPT and El Torito boot entry. The Windows test run passed 103 tests and skipped 27. Reconstructing the 238 MiB ISO from the 16 raw parts yielded SHA-256 `d16ecca8a556b3e4aa1ed116ffaae887b1878cd83f0d28415fc09d6c13969e49`. The earlier hardware trials cover RAM Xfce and SSD detection separately. Physical dual boot, EFI registration and persistent login are untested. On December 21, 2026 the ARM64 VM rehearsal passed the six guard tests, the install and a second boot to the graphical login screen. The test used a separate virtual kernel and a private disk file. The eight GiB outside the VM's fifth partition had the same SHA-256 before installation, after installation and after boot. No real Windows partition or firmware was involved. The VM uses an 8 GiB p5 after its mock recovery partition. The Yoga will use a 128 GiB p5 physically before Recovery. Recheck all actual GPT entries and geometry before using the installer. See the [VM results](results/v15-vm.json).
+The builder verified 4,920 Xfce filesystem entries, both compressed archives, the matching PCIe5-only DTB, kernel, EFI loader, FAT32 contents, GPT and El Torito boot entry. The Windows test run passed 103 tests and skipped 27. Reconstructing the 238 MiB ISO from the 16 raw parts yielded SHA-256 `d16ecca8a556b3e4aa1ed116ffaae887b1878cd83f0d28415fc09d6c13969e49`. The earlier hardware trials cover RAM Xfce and SSD detection separately. Physical dual boot, EFI registration and persistent login are untested. On December 21, 2026 the ARM64 VM rehearsal passed the six guard tests, the install and a second boot to the graphical login screen. The test used a separate virtual kernel and a private disk file. The eight GiB outside the VM's fifth partition had the same SHA-256 before installation, after installation and after boot. No real Windows partition or firmware was involved. The VM uses an 8 GiB p5 after its mock recovery partition. The Yoga has a 128 GiB p5 physically before Recovery. Recheck all actual GPT entries and geometry before using the installer. See the [VM results](results/v15-vm.json).
 
 ## Physical storage plan
 
@@ -23,6 +23,10 @@ The observed Windows layout includes a 146.484375 GiB unallocated interval betwe
 The reservation must be a new, unformatted GPT entry of project-specific type `b5228af3-2ce4-48f6-9bf0-ed53d14883c1` with 512-byte logical sectors. No drive letter, NTFS formatting, EFI formatting or re-use of an existing partition. A Windows basic-data volume is rejected. If Windows assigns different numbers, stop and reconcile the actual layout. Never renumber or delete Windows partitions to satisfy these checks. Windows inspection reported a fully decrypted C drive with protection off at the time of planning. Verify again before making a separate change.
 
 The inspection script `scripts/inspect-dual.ps1` is read-only. Neither the builder nor the ISO creates the partition. Have a readable independent backup of anything needed, verified recovery media and AC power. Obtain separate approval before creating the reservation and again before changing the EFI system partition or firmware settings.
+
+## Physical reservation confirmed
+
+On December 21, 2026 the owner ran the reservation helper in Windows PowerShell 5.1. DiskPart reported success and the helper verified the original four GPT entries and the new 128 GiB partition at the expected offset and type. The reservation step requested no format or boot changes. This confirms the Windows-side partition layout only. The installer has not been run against the physical SSD, and native dual boot is still untested. Leave p5 unformatted for the installer.
 
 ## Windows reservation helper
 
