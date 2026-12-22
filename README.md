@@ -1,5 +1,14 @@
 # Space Grade Linux for Yoga Slim 7x Gen 11 (83QR)
 
+## December 21, 2026 build results
+
+| File | Verified in the lab | Still to verify on the Yoga |
+| --- | --- | --- |
+| [SGL-83QR-v1.6-Xfce-wifi-live.iso](docs/results/v16-build.json) | RAM desktop, NetworkManager, nmcli, LXDM and virtual EFI handoff | Wi-Fi association, DNS and display stability |
+| [SGL-83QR-v1.7-Xfce-full-ERASE-SSD.iso](docs/results/v17-build.json) | Disposable disk installation, EFI file readback, VM disk boot, NetworkManager, graphical login and virtual EFI handoff | Wi-Fi and SSD together, interactive setup and internal UEFI boot |
+
+The linked reports include SHA-256 hashes. The ISO files contain device firmware and are stored outside this repository. Keep an off-device copy. The first hardware check uses the **v1.6 live image**. The v1.7 menu is for a whole-SSD installation and offers a power-off option before any writes.
+
 **[v1.7 full Xfce installer candidate](docs/FULL-XFCE.md)** targets one unencrypted SGL system on the entire SSD. Installing it erases Windows, WSL, recovery and the 128 GiB reservation. Verify the live radio and the read-only installer menu separately before an erase decision.
 
 **[v1.6 Wi-Fi live trial](docs/WIFI-LIVE.md)** isolates the WCN7850 on PCIe4 in a disposable Xfce desktop. NVMe is disabled. This experiment has no installer and leaves the v1.5 installation path unchanged.

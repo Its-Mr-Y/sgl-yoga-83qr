@@ -1,0 +1,42 @@
+{
+  "commit": "7b0d9921c93028d03b4135a19193d364d46c34b2",
+  "components_commit": "e620ff622d4264be80d592766aff11916aa30863",
+  "sha256": {
+    "Image": "bf3c27990de01b8a0f54fde90401e0f1db034817e072015a33f38f49775f42cc",
+    "wifi.config": "4dddb9ccbd1880a5f51ee114121788dee31cb46d0e3cbcd52d03a2829cd87fde",
+    "wifi.tar.gz": "2e19cb77a212737ec0746936c2165b732851035445051e6e7e2e0511be3892a7",
+    "YOGA.DTB": "ff6ac8d6b315a85c97341ec921985604cf5940ff8c5bb6b89be83a3330d976b4",
+    "BOOTAA64.EFI": "2996321b1d2749a561e32b020c6efbb2e377347ab936c87c71a3f695edd70715",
+    "tools.cpio.gz": "9dfb94d65a0eee9a3d5d35f17018c389a6071d52d2373903440e073f14c7ec3b",
+    "INITRD.GZ": "5c3353a03ee91c3bb4bcbb0edd27c5c1ae5901dd584d46d1e78b501931808e84",
+    "SGL-83QR-v1.6-Xfce-wifi-live.img": "a7ea11dd21051513f39dce466df67aece21cba5f3d79d6dcbeb2471b470d226a",
+    "SGL-83QR-v1.6-Xfce-wifi-live.iso": "48d4172d0589dad6c1a159d7524db523c19cefee0da398c1dbcad354ffb8d523"
+  },
+  "linux_firmware": "e08b01ffbcfea57ec1ce97ed20f11520cc09a906",
+  "firmware_sha256": {
+    "usr/lib/firmware/ath12k/WCN7850/hw2.0/LICENSE.QualcommAtheros_ath10k": "337a55102138d7baa143ee4a4c6c91693e0113fece35d380b2a12109e8c23b3f",
+    "usr/lib/firmware/ath12k/WCN7850/hw2.0/Notice.txt": "515bf4c9d620a87458e4447fe01a0e9bc384d1c3e0037cc4c3d2037b1ff25525",
+    "usr/lib/firmware/ath12k/WCN7850/hw2.0/amss.bin": "43aadfd3df887f27de74020273aee484bac6a31dd53068f91baf2a9b094d6a68",
+    "usr/lib/firmware/ath12k/WCN7850/hw2.0/m3.bin": "0e72f44df7defc269fe92dcea25d4d409046c04b77d41c510c52879b3dfc1055",
+    "usr/lib/firmware/ath12k/WCN7850/hw2.0/board-2.bin": "1480382c72a15c07bfd49881e50260150418f40459955662921e42198ec0d3ee"
+  },
+  "hardware": "untested",
+  "rehearsal": {
+    "sha256": {
+      "INITRD.GZ": "5c3353a03ee91c3bb4bcbb0edd27c5c1ae5901dd584d46d1e78b501931808e84",
+      "virtual-Image": "0070147c0b7fb3f4b57d105d07fbf01b21e2a1d970df070bb5b7d265bdceb141"
+    },
+    "markers": [
+      "WIFI-VM-ROOT",
+      "WIFI-VM-NETWORKMANAGER",
+      "GRAPHICAL-LOGIN"
+    ]
+  },
+  "tests": {
+    "archive": "pass",
+    "iso_fat": "pass",
+    "efi_stub": "pass",
+    "vm_desktop": "pass"
+  },
+  "finished_utc": "2026-12-22T04:09:54.605274+00:00"
+}
