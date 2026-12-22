@@ -158,7 +158,7 @@ def inject(image, additions):
     debug(image, "\n".join(commands) + "\n", write=True)
 
 
-def tools_archive(tools, output, early):
+def tools_archive(tools, output, early, *, encrypted=False):
     check(set(early) == REGDB | RADIO and all(early.values()), "Invalid early firmware")
     arc["regular"](tools)
     init = read(tools.read_bytes(), {"init"})["init"]
@@ -170,7 +170,10 @@ def tools_archive(tools, output, early):
               and records["lib"][1] == sha(b"usr/lib"), "Missing tools /lib symlink")
         put = arc["append"]
         put(dest, records, "init", 0o100755, init)
-        put(dest, records, "sgl-full-v17", 0o100444, b"full-v17\n")
+        if encrypted:
+            put(dest, records, "sgl-luks-v18", 0o100444, b"luks-v18\n")
+        else:
+            put(dest, records, "sgl-full-v17", 0o100444, b"full-v17\n")
         for name, data in sorted(early.items()):
             parts = safe(name).split("/")
             for end in range(1, len(parts)):

@@ -1,0 +1,18 @@
+# Reuse the SGL Wi-Fi build cache. Only build the unbundled installer tools.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-wifi.yml
+
+target:
+  - sgl-yoga-luks
+
+local_conf_header:
+  yoga_luks: |
+    # Scarthgap appends udev for class-target even with explicit PACKAGECONFIG.
+    # Without a running udev daemon libdevmapper must create its own device nodes.
+    # Use OpenSSL in userspace without the optional AF_ALG backend.
+    PACKAGECONFIG:pn-cryptsetup = "cryptsetup keyring internal-argon2 blkid luks-adjust-xts-keysize openssl luks2"
+    PACKAGECONFIG:remove:pn-cryptsetup = "udev"
+    PACKAGECONFIG:remove:pn-lvm2 = "udev"
+    LUKS2_PBKDF:pn-cryptsetup = "argon2id"
