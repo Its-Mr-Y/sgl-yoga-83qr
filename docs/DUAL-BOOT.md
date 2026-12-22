@@ -24,6 +24,12 @@ The reservation must be a new, unformatted GPT entry of project-specific type `b
 
 The inspection script `scripts/inspect-dual.ps1` is read-only. Neither the builder nor the ISO creates the partition. Have a readable independent backup of anything needed, verified recovery media and AC power. Obtain separate approval before creating the reservation and again before changing the EFI system partition or firmware settings.
 
+## Windows reservation helper
+
+The script `scripts/reserve-dual.ps1` defaults to a read-only preview. Only the explicit `-Reserve` switch from an administrator PowerShell session requests a change. Obtain approval for the partition-table update first. The helper verifies this Yoga, the Windows system disk, its identity, the four original partition types, their offsets and their sizes. It repeats the checks before handing a fixed plan to DiskPart. The only creation request uses the [documented GPT type and offset arguments](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/create-partition-primary) for one new partition without a drive letter or filesystem. It does not delete, convert, shrink, format, mount or change the boot configuration. It rejects a changed or ambiguous layout. A power failure or partitioning error can still make the computer unbootable.
+
+The script compares the original entries again after creation. A verification failure can mean the reservation exists with unexpected numbering. Stop and inspect immediately. Do not retry a write or adjust Recovery to make a check pass. If Windows offers to format the new space, decline. The offline PowerShell fixtures exercise synthetic layouts and replace the creation routine with a counter. They cannot establish physical results.
+
 ## Install and boot boundaries
 
 1. Validate in the disposable VM first. The Windows host runs the Linux checks in its existing WSL build environment using `bash scripts/test-dual`. This requires the pinned virtual kernel and QEMU, and checks the simulated first four partitions and the GPT before and after both guest runs.
