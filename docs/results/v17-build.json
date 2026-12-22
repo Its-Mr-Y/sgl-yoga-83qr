@@ -1,0 +1,41 @@
+{
+  "commit": "0895ab41d2fecfd85ed615c803a0a9c091a4ef91",
+  "components_commit": "e620ff622d4264be80d592766aff11916aa30863",
+  "sha256": {
+    "BOOTAA64.EFI": "2996321b1d2749a561e32b020c6efbb2e377347ab936c87c71a3f695edd70715",
+    "Image": "4f557d948209683e3345fe89bbe48c487a99ef93b4d52bae971302d6d5344fa0",
+    "YOGA.DTB": "d9cfa177335b50a9c8a3718dbdd555307b927a493815886e09dc07406d49df4f",
+    "installed.cpio.gz": "bd5ccfa004280fad0b05281abeee9f18678c77fbd0ee04ba520e60b4afa9bdf3",
+    "system.ext4": "e7de733d0ee6dcab308349eb56504e95f3943fa8204cde8f079fa0fa5b18c447",
+    "tools.cpio.gz": "b586eba0f657b1d02a66a41e134b78c1f0bcb6811633a86c1cbfd3249ced1345",
+    "installer.cpio.gz": "f4f5804131f710c4b62f53298d3b0ec77db8d5331cf530267f49640bc5937cbd",
+    "full.config": "5ce90cd144e5e721e7b62c72f2958675d4b25881f9c8719607d29287f07f3e6c",
+    "SGL-83QR-v1.7-Xfce-full-ERASE-SSD.img": "4b9c4c748e11116a6135e13fbfd75403268a9e32151cf0e0938e5f26849b46f0",
+    "SGL-83QR-v1.7-Xfce-full-ERASE-SSD.iso": "0bec4575fd7392eee240f5665392fe04d8f4d8a87d7fa9685d027c530e373691"
+  },
+  "rehearsal": {
+    "sha256": {
+      "installer_initrd": "8967c25520a6a3d9766a274dc3fdeffa0d33df1532d40a22bd9971b29d5308ae",
+      "SGL.EFI": "0070147c0b7fb3f4b57d105d07fbf01b21e2a1d970df070bb5b7d265bdceb141",
+      "INITRD.GZ": "bd5ccfa004280fad0b05281abeee9f18678c77fbd0ee04ba520e60b4afa9bdf3"
+    },
+    "markers": [
+      "INSTALL-PASS",
+      "reboot: Power down",
+      "ESP-READBACK-PASS",
+      "DISK-ROOT-PASS",
+      "multi-user.target",
+      "graphical.target",
+      "NETWORKMANAGER-ACTIVE",
+      "GRAPHICAL-LOGIN"
+    ]
+  },
+  "hardware": "untested",
+  "linux_firmware": "e08b01ffbcfea57ec1ce97ed20f11520cc09a906",
+  "tests": {
+    "vm_install_and_login": "pass",
+    "iso_fat": "pass",
+    "efi_stub": "pass"
+  },
+  "finished_utc": "2026-12-22T04:14:56.573364+00:00"
+}
