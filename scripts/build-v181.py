@@ -53,18 +53,15 @@ def build(source, output, revision):
     files = iso["read_iso"](read_source(source))
     for name, key in PINS.items():
         check(sha(files[name]) == record[key], f"{name} is not the recorded v1.8 file")
+    print("Your v1.8 copy is good. All four boot files match the build record. Building...", flush=True)
     program = archive["compose"]()
     text = program.decode()
     check(re.search(r'resize2fs "\$target" \|\| return 1\n(?:\s*#.*\n)*\s*e2fsck -fp "\$target"', text),
           "The post-resize check is missing")
     output.mkdir(exist_ok=False)
-    inputs = []
-    for name in PINS:
-        path = output / ("part-" + name.rsplit("/", 1)[-1])
-        path.write_bytes(replace_init(files[name], program) if name == "INITRD.GZ" else files[name])
-        inputs.append(path)
+    blobs = [replace_init(files[n], program) if n == "INITRD.GZ" else files[n] for n in PINS]
     image = output / (LABEL + ".img")
-    iso["media"]["build"](inputs, image, mahua=True)
+    runpy.run_path(str(HERE / "fat32.py"))["build"](blobs, image)
     raw = image.read_bytes()
     disk = iso["build"](raw, "luks")
     digest = iso["verify"](disk, raw, "luks")
@@ -74,10 +71,7 @@ def build(source, output, revision):
         if name != "INITRD.GZ":
             check(final[name] == files[name], "Unexpected change in " + name)
     check(base["save"](output / (LABEL + ".iso"), disk) == digest, "Bad ISO checksum")
-    for path in (*inputs, image):
-        path.unlink()
-    for extra in output.glob("*.img.sha256"):
-        extra.unlink()
+    image.unlink()
     (output / "v181-results.json").write_text(json.dumps(dict(
         commit=revision, base="v1.8", sha256={LABEL + ".iso": digest, "init": sha(program),
         **{k: sha(v) for k, v in final.items() if k in PINS}},
