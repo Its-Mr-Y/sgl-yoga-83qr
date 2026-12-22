@@ -55,7 +55,17 @@ LIVE_INFO = (
     "PCIe host nodes disabled in the live board description.\r\n"
 ).encode("ascii")
 
+CANDIDATE_INFO = (
+    "Space Grade Linux | 83QR Mahua | ARM64 UEFI | Xfce dual boot v1.5\r\n"
+    "Experimental installer. Prepare a dedicated 128 GiB SGL partition\r\n"
+    "separately. Confirming installation overwrites that partition.\r\n"
+    "Designed to preserve Windows. No automatic repartitioning.\r\n"
+    "Verify independent backups and recovery media before confirming.\r\n"
+    "SGL is unencrypted. Wi-Fi and cellular are disabled.\r\n"
+).encode("ascii")
+
 METADATA = {
+    "candidate": (b"SGL_DUAL_15", CANDIDATE_INFO),
     "live": (b"SGL_XFCE_LIVE14", LIVE_INFO),
     False: (b"SGL_83QR_V12", INFO),
     True: (b"SGL_INSTALL_13", INSTALL_INFO),
@@ -131,6 +141,8 @@ def iso9660(end, extents, installer=False):
     title = b"SPACE GRADE LINUX 83QR XFCE INSTALLER" if installer else b"SPACE GRADE LINUX 83QR RAM DIAGNOSTIC"
     if installer == "live":
         title = b"SPACE GRADE LINUX 83QR XFCE LIVE DESKTOP"
+    if installer == "candidate":
+        title = b"SPACE GRADE LINUX 83QR XFCE DUAL BOOT INSTALLER"
     pvd[574:702] = title.ljust(128)
     pvd[813:847] = b"2026122100000000\0" * 2
     pvd[847:881] = b"0000000000000000\0" * 2
@@ -216,6 +228,17 @@ def read_iso(disk):
     return contents
 
 
+def check_candidate(initrd):
+    """Prevent attaching the dual boot label to an older whole-disk payload."""
+    archive = runpy.run_path(str(Path(__file__).with_name("candidate-archive.py")))
+    try:
+        parts = archive["read"](initrd, {"install-mode", "init"})
+    except (EOFError, OSError, zlib.error) as exc:
+        raise ValueError("invalid candidate initramfs") from exc
+    check(parts["install-mode"] == b"dual-yoga\n" and b"SGL-83QR: DUAL-READY" in parts["init"],
+          "expected a v1.5 dual boot installer initramfs")
+
+
 def verify(disk, raw, installer=False):
     base, sectors = v1["find_esp"](disk)
     check(base == OFFSET and base + sectors*512 == len(raw), "wrong ESP size")
@@ -228,6 +251,8 @@ def verify(disk, raw, installer=False):
     check(disk[16*BLOCK+40:16*BLOCK+72] == expected.ljust(32), "wrong ISO volume label")
     for path in PATHS:
         check(files[path] == read(path), f"ISO/FAT mismatch in {path}")
+    if installer == "candidate":
+        check_candidate(files["INITRD.GZ"])
     audit["audit"](audit["nodes"](files["YOGA.DTB"]))
     return sha(disk)
 
@@ -235,6 +260,8 @@ def verify(disk, raw, installer=False):
 def build(raw, installer=False):
     read = v1["fat_reader"](raw, OFFSET, (len(raw)-OFFSET)//512)
     files = {n: read(n) for n in PATHS}
+    if installer == "candidate":
+        check_candidate(files["INITRD.GZ"])
     files["README.TXT"] = METADATA[installer][1]
     # Put the ISO file copies after the original ESP so the raw and optical
     # boot paths share the exact tested BPB, FAT chains, offsets and bytes.
@@ -261,6 +288,8 @@ def main():
     kind.add_argument("--live", action="store_true")
     kind.add_argument("--installer", action="store_true")
     kind.add_argument("--ssd-only", action="store_true", help="use v1.3.1 SSD-only installer metadata")
+    kind.add_argument("--candidate", action="store_true",
+                      help="use v1.5 Xfce dual boot metadata for a dedicated 128 GiB SGL partition")
     parser.add_argument("image", type=Path)
     parser.add_argument("iso", type=Path)
     args = parser.parse_args()
@@ -268,6 +297,8 @@ def main():
         args.installer = "live"
     if args.ssd_only:
         args.installer = "ssd-only"
+    if args.candidate:
+        args.installer = "candidate"
     path = args.iso
     sidecar = Path(str(path)+".sha256")
     expected = media["verify"](args.image, mahua=True)

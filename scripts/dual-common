@@ -1,0 +1,249 @@
+#!/bin/sh
+# Shared by the dual-boot installer and boot-only initrd. All sizes in 512-byte sectors.
+[ "$$" -eq 1 ] || exit 1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 022
+sys=/sys
+proc=/proc
+dev=/dev
+root=/newroot
+mode=unknown
+sgl_type=b5228af3-2ce4-48f6-9bf0-ed53d14883c1
+
+stop() {
+    sync
+    poweroff -f
+    while :; do sleep 60; done
+}
+
+fail() {
+    echo "SGL-83QR: DUAL-FAIL $1"
+    for path in /target/proc /target/dev /target /newroot; do
+        umount "$path" 2>/dev/null || :
+    done
+    if [ "$mode" != vm ]; then
+        echo "Stopped. Photograph this message. Press Enter to shut down."
+        IFS= read -r reply || sleep 15
+    fi
+    stop
+}
+
+board() {
+    dt="$sys/firmware/devicetree/base"
+    compat=$(tr '\000' '\n' < "$dt/compatible") || return 1
+    case "$mode" in
+        vm)
+            [ "$compat" = linux,dummy-virt ] &&
+                grep -Eq "(^| )sgl_virt_${purpose}( |$)" "$proc/cmdline" ;;
+        yoga)
+            [ "$compat" = "$(printf 'lenovo,yoga-slim7x-gen11\nqcom,mahua')" ] || return 1
+            set -- "$dt"/cpus/cpu@*
+            [ "$#" -eq 12 ] || return 1
+            [ -r "$sys/class/dmi/id/product_name" ] &&
+                grep -qx 83QR "$sys/class/dmi/id/product_name" || return 1
+            for part in pcie@1bf0000 phy@1bf6000 pcie@1c00000 phy@1c06000 pcie@1b80000 phy@1b90000; do
+                [ "$(tr -d '\000' < "$dt/soc@0/$part/status")" = disabled ] || return 1
+            done
+            for part in pcie@1b40000 phy@1b50000; do
+                [ "$(tr -d '\000' < "$dt/soc@0/$part/status")" = okay ] || return 1
+            done ;;
+        *) return 1 ;;
+    esac
+}
+
+match_node() {
+    # Compare the devtmpfs node to the kernel's major/minor pair.
+    [ -b "/dev/$1" ] && [ ! -L "/dev/$1" ] || return 1
+    pair=$(cat "$sys/class/block/$1/dev") || return 1
+    [ "$(stat -c '%t:%T' "/dev/$1")" = "$(printf '%x:%x' "${pair%:*}" "${pair#*:}")" ]
+}
+
+idle() {
+    for entry in "$sys/block/$drive" "$sys/block/$drive/$drive"*; do
+        [ -f "$entry/dev" ] || continue
+        number=$(cat "$entry/dev") || return 1
+        set -- "$entry"/holders/*
+        [ ! -e "$1" ] || return 1
+        while read -r mid parent mounted_dev rest; do
+            [ "$mounted_dev" != "$number" ] || return 1
+        done < "$proc/self/mountinfo"
+    done
+    if [ -r "$proc/swaps" ]; then
+        [ "$(wc -l < "$proc/swaps")" -eq 1 ] || return 1
+    fi
+}
+
+
+select_disk() {
+    set -- "$sys"/block/*
+    [ "$#" = 1 ] && [ -d "$1" ] || return 1
+    node=$1
+    drive=${node##*/}
+    disk=/dev/$drive
+    [ "$(cat "$node/removable")" = 0 ] &&
+        [ "$(cat "$node/queue/logical_block_size")" = 512 ] || return 1
+    sequence=$(cat "$node/diskseq") && blocks=$(cat "$node/size") || return 1
+    case "$mode" in
+        yoga)
+            [ "$drive" = nvme0n1 ] && [ "$blocks" = 2000409264 ] || return 1
+            case "$(readlink -f "$node")" in
+                */1b40000.pcie/pci0005:00/*/nvme/nvme0/nvme0n1) ;;
+                *) return 1 ;;
+            esac
+            [ "$(cat "$sys/class/nvme/nvme0/transport")" = pcie ] || return 1
+            model=$(cat "$sys/class/nvme/nvme0/model") && [ -n "$model" ] || return 1
+            prefix=nvme0n1p ;;
+        vm)
+            [ "$drive" = vda ] && [ "$blocks" = 33554432 ] || return 1
+            case "$(readlink -f "$node")" in */virtio*/block/vda) ;; *) return 1 ;; esac
+            prefix=vda ;;
+        *) return 1 ;;
+    esac
+    match_node "$drive" && idle || return 1
+    identity="$drive/$sequence/$blocks/$(cat "$node/dev")"
+    part=${prefix}5
+    device=/dev/$part
+}
+
+partition_matches() {
+    label=$prefix$1
+    partnode=$node/$label
+    match_node "$label" &&
+        [ "$(cat "$partnode/partition")" = "$1" ] &&
+        [ "$(cat "$partnode/start")" = "$2" ] &&
+        [ "$(cat "$partnode/size")" = "$3" ] || return 1
+    # Two arguments query the GPT type. Never supply a replacement type.
+    type=$(sfdisk --part-type "$disk" "$1") || return 1
+    [ "$(echo "$type" | tr A-F a-f)" = "$4" ]
+}
+
+layout() {
+    set -- "$node"/"$prefix"*
+    [ "$#" = 5 ] || return 1
+    efi=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+    msr=e3c9e316-0b5c-4db8-817d-f92df00215ae
+    data=ebd0a0a2-b9e5-4433-87c0-68b6b72699c7
+    recovery=de94bba4-06d1-4d40-a16a-bfd50179d6ac
+    case "$mode" in
+        yoga)
+            partition_matches 1 2048 921600 "$efi" &&
+            partition_matches 2 923648 32768 "$msr" &&
+            partition_matches 3 956416 1688156160 "$data" &&
+            partition_matches 4 1996312576 4096000 "$recovery" &&
+            partition_matches 5 1689112576 268435456 "$sgl_type" || return 1 ;;
+        vm)
+            partition_matches 1 2048 524288 "$efi" &&
+            partition_matches 2 526336 32768 "$msr" &&
+            partition_matches 3 559104 1048576 "$data" &&
+            partition_matches 4 1607680 524288 "$recovery" &&
+            partition_matches 5 2131968 16777216 "$sgl_type" || return 1 ;;
+        *) return 1 ;;
+    esac
+    devno=$(cat "$node/$part/dev") && [ -n "$devno" ]
+}
+
+same_target() {
+    board && select_disk && [ "$identity" = "$original" ] && layout && [ "$devno" = "$original_part" ]
+}
+
+protect_windows() {
+    for index in 1 2 3 4; do
+        protected=/dev/$prefix$index
+        blockdev --setro "$protected" && [ "$(blockdev --getro "$protected")" = 1 ] || return 1
+    done
+}
+
+permit_root() {
+    same_target && [ "$(blockdev --getro "$disk")" = 1 ] || return 1
+    blockdev --setrw "$disk" && protect_windows && blockdev --setrw "$device" || return 1
+    same_target && [ "$(blockdev --getro "$device")" = 0 ] || return 1
+    for index in 1 2 3 4; do
+        [ "$(blockdev --getro "/dev/$prefix$index")" = 1 ] || return 1
+    done
+}
+
+start() {
+    mount -t devtmpfs devtmpfs /dev || fail dev
+    exec </dev/console >/dev/console 2>&1
+    mount -t proc -o ro,nosuid,nodev,noexec proc /proc || fail proc
+    mount -t sysfs -o nosuid,nodev,noexec sysfs /sys || fail sys
+    if [ "$mode" = detect ] && [ "$purpose" = disk ]; then
+        mode=yoga
+        if grep -Eq '(^| )sgl_virt_disk( |$)' /proc/cmdline; then mode=vm; fi
+    fi
+    board || fail board
+    if [ "$mode" = yoga ]; then
+        param=/sys/module/printk/parameters/ignore_loglevel
+        if [ -w "$param" ]; then echo N > "$param" || :; fi
+        dmesg -n 3 || :
+    fi
+    for tool in sfdisk blockdev blkid readlink stat grep tr switch_root; do
+        command -v "$tool" >/dev/null || fail "Missing $tool"
+    done
+    n=0
+    until select_disk; do
+        [ "$n" -lt 30 ] || fail "Expected one idle supported SSD"
+        n=$((n+1))
+        sleep 1
+    done
+    original=$identity
+    [ "$(blockdev --getro "$disk")" = 0 ] && blockdev --setro "$disk" &&
+        [ "$(blockdev --getro "$disk")" = 1 ] || fail read-only
+    n=0
+    until [ -b "$device" ]; do
+        [ "$n" -lt 5 ] || fail "No dedicated SGL p5. No partitions created."
+        n=$((n+1))
+        sleep 1
+    done
+    layout && [ "$(blockdev --getro "$device")" = 1 ] || fail "Unexpected GPT. No changes."
+    original_part=$devno
+}
+
+mount_matches() {
+    while read -r id parent source subtree target opts rest; do
+        [ "$target" = "$root" ] || continue
+        [ "$source" = "$devno" ] && [ "$subtree" = / ] || return 1
+        case ",$opts," in *",$1,"*) ;; *) return 1 ;; esac
+        case "$rest" in *"- ext4 "*) return 0 ;; *) return 1 ;; esac
+    done < "$proc/self/mountinfo"
+    return 1
+}
+
+installed_root() {
+    # The built system uses usrmerge. Do not follow a root-supplied absolute
+    # symlink into the initramfs during the read-only identity check.
+    for directory in etc usr usr/lib usr/sbin usr/lib/systemd dev; do
+        [ -d "$root/$directory" ] && [ ! -L "$root/$directory" ] || return 1
+    done
+    for file in etc/sgl-83qr-installed usr/lib/os-release usr/lib/systemd/systemd; do
+        [ -f "$root/$file" ] && [ ! -L "$root/$file" ] || return 1
+    done
+    grep -Fqx 'SGL83QR-dual-v1.5' "$root/etc/sgl-83qr-installed" &&
+        grep -qx 'ID=sgl' "$root/usr/lib/os-release" &&
+        [ "$(readlink "$root/sbin")" = usr/sbin ] &&
+        [ "$(readlink "$root/usr/sbin/init")" = ../lib/systemd/systemd ] &&
+        [ -x "$root/sbin/init" ]
+}
+
+root_link() {
+    if [ ! -e "$dev/root" ] && [ ! -L "$dev/root" ]; then
+        ln -s "$device" "$dev/root" || return 1
+    fi
+    [ -L "$dev/root" ] && [ "$(readlink "$dev/root")" = "$device" ]
+}
+
+
+boot_installed() {
+    mkdir -p "$root" && [ ! -L "$root" ] || fail directory
+    mount -t ext4 -o ro,noload "$device" "$root" || fail read-only-root
+    mount_matches ro && installed_root || fail identity
+    umount "$root" || fail unmount
+    permit_root && root_link || fail changed
+    mount -t ext4 -o rw "$device" "$root" || fail read-write
+    mount_matches rw && installed_root || fail recheck
+    umount /sys && umount /proc || fail teardown
+    mount -o move /dev /newroot/dev || fail move
+    echo "SGL-83QR: DISK-ROOT-PASS"
+    exec switch_root /newroot /sbin/init
+    fail switch-root
+}

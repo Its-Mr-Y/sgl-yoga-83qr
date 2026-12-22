@@ -1,0 +1,5 @@
+# Appended to dual-common in the boot-only initrd. Never accepts an install request.
+purpose=disk
+mode=detect
+start
+boot_installed

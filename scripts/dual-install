@@ -1,0 +1,175 @@
+# Appended to dual-common on the USB. There is no partitioning or EFI write path.
+vm_graphics_check() {
+    [ "$mode" = vm ] && [ "$drive" = vda ] || return 1
+    units=/target/etc/systemd/system
+    mkdir -p "$units/graphical.target.wants" || return 1
+    cat > "$units/sgl-vm.service" <<'EOF' || return 1
+[Unit]
+Description=Virtual graphical login readiness
+[Service]
+Type=simple
+ExecStart=/bin/sh /etc/sgl-vm-check
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/ttyAMA0
+EOF
+    cat > /target/etc/sgl-vm-check <<'EOF' || return 1
+#!/bin/sh
+tries=0
+while [ "$tries" -lt 100 ]; do
+    if systemctl is-active --quiet graphical.target &&
+        systemctl is-active --quiet lxdm.service && [ -S /tmp/.X11-unix/X0 ] &&
+        grep -qsE '^(Xorg|X)$' /proc/[0-9]*/comm &&
+        grep -qs '^lxdm-greeter' /proc/[0-9]*/comm; then
+        echo "SGL-83QR: GRAPHICAL-LOGIN"
+        exit 0
+    fi
+    sleep 1
+    tries=$((tries+1))
+done
+systemctl status lxdm.service --no-pager
+tail -n 18 /var/log/Xorg.0.log
+echo "SGL-83QR: GRAPHICAL-FAIL"
+exit 1
+EOF
+    ln -s ../sgl-vm.service "$units/graphical.target.wants/sgl-vm.service"
+}
+
+configure_display() {
+    units=/target/etc/systemd/system
+    first="$units/getty.target.wants/getty@tty1.service"
+    second="$units/getty.target.wants/getty@tty2.service"
+    [ "$(readlink "$units/display-manager.service")" = /usr/lib/systemd/system/lxdm.service ] &&
+        [ "$(readlink "$units/default.target")" = /usr/lib/systemd/system/graphical.target ] &&
+        [ "$(readlink "$second")" = ../../../../usr/lib/systemd/system/getty@.service ] &&
+        grep -qx 'session=/usr/bin/startxfce4' /target/etc/lxdm/lxdm.conf &&
+        grep -qx '/dev/root / ext4 defaults,rw 0 1' /target/etc/fstab || return 1
+    # Yocto re-enabled tty1 after the recipe ran. Give LXDM the same VT as v1.4.
+    if [ -L "$first" ]; then
+        [ "$(readlink "$first")" = /usr/lib/systemd/system/getty@.service ] && rm "$first" || return 1
+    fi
+    [ ! -L "$first" ] && [ ! -e "$first" ]
+}
+
+set_password() {
+    until setsid cttyhack chroot /target /usr/bin/passwd "$1" </dev/tty1 >/dev/tty1 2>&1; do
+        echo "Password setup failed. Enter retries. P stops with an incomplete installation."
+        IFS= read -r retry && [ -z "$retry" ] || return 1
+    done
+}
+
+configure_account() {
+    mount --bind /dev /target/dev && mount -t proc proc /target/proc || return 1
+    grep -qx /usr/bin/bash /target/etc/shells &&
+        chroot /target /usr/sbin/useradd -m -s /usr/bin/bash "$login" || return 1
+    if [ "$mode" = yoga ]; then
+        echo "Choose a local password for $login. Typed passwords stay hidden."
+        set_password "$login" || return 1
+        echo "Choose a separate local administrator password for su."
+        set_password root || return 1
+    else
+        vm_graphics_check || return 1
+    fi
+    umount /target/proc && umount /target/dev
+}
+
+
+empty_target() {
+    # Probe filesystem signatures only, ignoring the GPT entry itself.
+    dd if="$device" of=/dev/null bs=4096 count=1 2>/dev/null || return 1
+    probe=$(blkid -p -D "$device" 2>&1)
+    [ "$?" = 2 ] && [ -z "$probe" ]
+}
+
+consent() {
+    [ "$mode" = yoga ] || return 1
+    echo "This will overwrite $device only. It cannot be undone."
+    echo "Confirm your backups and recovery media, and connect AC power."
+    echo "SGL is experimental, offline and unencrypted. No onboard Wi-Fi."
+    echo "Type RECOVERY READY to continue. Anything else cancels."
+    IFS= read -r reply && [ "$reply" = 'RECOVERY READY' ] || return 1
+    token=$(cat "$proc/sys/kernel/random/uuid") || return 1
+    token=${token%%-*}
+    [ "${#token}" = 8 ] || return 1
+    echo "Final confirmation. Install SGL on the dedicated 128 GiB partition only."
+    echo "Type exactly  INSTALL $part $token"
+    IFS= read -r reply && [ "$reply" = "INSTALL $part $token" ]
+}
+
+offer() {
+    echo "SGL-83QR: DUAL-READY"
+    echo "Space Grade Linux  |  Xfce  |  83QR dual boot v1.5"
+    echo "$model   Dedicated SGL partition $device   128 GiB"
+    lsblk --bytes --output NAME,SIZE,TYPE,FSTYPE,RO "$disk" || fail listing
+    if empty_target; then
+        echo "I + Enter   Install to unused SGL partition only."
+        echo "P + Enter   Power off. Anything else cancels."
+        IFS= read -r choice || stop
+        case "$choice" in
+            i|I) consent || fail "Cancelled before writing" ;;
+            *) stop ;;
+        esac
+    else
+        echo "Installation blocked. The partition is in use or could not be verified."
+        echo "B + Enter   Boot a verified existing SGL system. Anything else powers off."
+        IFS= read -r choice || stop
+        case "$choice" in
+            b|B) boot_installed; fail boot ;;
+            *) stop ;;
+        esac
+    fi
+}
+
+copy_desktop() {
+    echo "Copying SGL to $device and verifying the filesystem."
+    dd if=/payload/system.ext4 of="$device" bs=4M conv=fsync || fail copy
+    digest=$(dd if="$device" bs=1M count=580 | sha256sum) || fail readback
+    [ "${digest%% *}" = "$rootsha" ] || fail readback
+    e2fsck -fp "$device" || [ "$?" = 1 ] || fail filesystem
+    echo "Growing ext4 inside the SGL partition. Keep power connected."
+    resize2fs -p "$device" || fail resize
+    mkdir -p /target && mount -t ext4 -o rw "$device" /target || fail mount
+    grep -qx 'ID=sgl' /target/usr/lib/os-release && [ -x /target/usr/bin/xfce4-session ] || fail desktop
+    login=yoga
+    configure_display || fail display
+    configure_account || fail account
+    echo SGL83QR-dual-v1.5 > /target/etc/sgl-83qr-installed || fail marker
+    echo "Checking the expanded filesystem."
+    sync && umount /target && e2fsck -fn "$device" || fail final-check
+    same_target || fail changed
+    echo "SGL-83QR: INSTALL-PASS"
+    if [ "$mode" = yoga ]; then
+        echo "Press Enter to shut down. Use B on this USB to verify the installed desktop."
+        echo "Internal firmware entry setup is separate. Windows boot files are untouched."
+        IFS= read -r reply || sleep 15
+    fi
+    stop
+}
+
+purpose=install
+case "$(cat /install-mode)" in
+    dual-yoga) mode=yoga ;;
+    dual-vm) mode=vm ;;
+    *) fail mode ;;
+esac
+start
+echo "SGL-83QR: INSTALLER-PID1"
+for tool in lsblk dd e2fsck resize2fs sha256sum chroot setsid cttyhack rm; do
+    command -v "$tool" >/dev/null || fail "Missing $tool"
+done
+[ "$mode" = vm ] || [ -c /dev/tty1 ] || fail console
+echo "Verifying payload in memory."
+(cd /payload && sha256sum -c SHA256.TXT) || fail payload
+[ "$(stat -c %s /payload/system.ext4)" = 608174080 ] || fail root-size
+rootsha=591362e390963b7a2002e262f0b9611dcdad5c7f6eefce9f2f06e52a243be6ac
+digest=$(sha256sum /payload/system.ext4) || fail hash
+[ "${digest%% *}" = "$rootsha" ] || fail root-hash
+echo "SGL-83QR: INSTALLER-READY"
+case "$mode" in
+    yoga) offer ;;
+    vm) [ "$drive" = vda ] || fail device ;;
+    *) fail mode ;;
+esac
+same_target && empty_target || fail "Refusing a changed or nonempty target"
+permit_root && empty_target || fail "Target protection check"
+copy_desktop

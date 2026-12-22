@@ -26,9 +26,21 @@ def live_board(dtb):
 
 
 def rebuild(raw: bytes, dtb: bytes, initrd: bytes) -> bytearray:
-    """Keep the two original EFI files and rebuild every allocation after them."""
     check(len(raw) == 131072000 and digest(raw) == BASE, "Expected the published v1.3.1 IMG")
     live_board(dtb)
+    return _repack(raw, dtb, initrd)
+
+
+def rebuild_installer(raw: bytes, initrd: bytes) -> bytearray:
+    """The installer retains the exact PCIe5 board that enumerated the SSD."""
+    check(len(raw) == 131072000 and digest(raw) == BASE, "Expected the published v1.3.1 IMG")
+    dtb = ssd["files"](raw)["YOGA.DTB"]
+    check(digest(dtb) == ssd["MODIFIED"], "Unexpected installer board")
+    return _repack(raw, dtb, initrd)
+
+
+def _repack(raw: bytes, dtb: bytes, initrd: bytes) -> bytearray:
+    """Keep the two original EFI files and rebuild every allocation after them."""
     check(len(initrd) > 18 and initrd.startswith(b"\x1f\x8b\x08"), "Expected a gzip initramfs")
     base = media["OFFSET"]
     bps, spc, reserved, count = struct.unpack_from("<HBHB", raw, base + 11)
@@ -51,7 +63,7 @@ def rebuild(raw: bytes, dtb: bytes, initrd: bytes) -> bytearray:
     wanted["SHA256.TXT"] = manifest
     payloads = (dtb, initrd, manifest)
     sizes = [(len(blob) + BPS - 1) // BPS for blob in payloads]
-    check(first + sum(sizes) <= limit, "Live payload does not fit the ESP")
+    check(first + sum(sizes) <= limit, "Payload does not fit the ESP")
 
     disk = bytearray(raw)
     pos = directory + (first-2) * BPS
@@ -83,5 +95,5 @@ def rebuild(raw: bytes, dtb: bytes, initrd: bytes) -> bytearray:
           and raw[primary+508:primary+512] == b"\0\0\x55\xaa", "Invalid FSInfo")
     struct.pack_into("<II", disk, primary+488, limit-cluster, cluster if cluster < limit else 0xffffffff)
     disk[mirror:mirror+BPS] = disk[primary:primary+BPS]
-    check(len(disk) == len(raw) and ssd["files"](disk) == wanted, "Live FAT readback mismatch")
+    check(len(disk) == len(raw) and ssd["files"](disk) == wanted, "FAT readback mismatch")
     return disk

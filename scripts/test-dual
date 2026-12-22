@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# No physical drives are attached. This tests only disposable VM files.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+test "$(id -u)" != 0 || { echo 'Run in the normal WSL user account.'; exit 1; }
+test -d work/candidate || { echo 'Missing candidate directory.'; exit 1; }
+log=$(mktemp work/candidate/vm-trial-XXXXXXXX.log)
+exec > >(tee "$log") 2>&1
+echo "Checking dual-boot guards and scripts. Private log at $log"
+cat scripts/dual-common scripts/dual-install | sh -n
+cat scripts/dual-common scripts/dual-start | sh -n
+python3 -B -m unittest discover -s tests -p test_dual_guards.py
+python3 -B -u scripts/rehearse-candidate.py
