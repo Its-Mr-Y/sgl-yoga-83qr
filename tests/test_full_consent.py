@@ -71,12 +71,15 @@ class FullFixtures(unittest.TestCase):
 
     def test_profile_bytes_and_legacy_default(self):
         subprocess.run(["/bin/sh", "-n", INIT], check=True)
-        code = function("read_profile").replace("/sgl-full-v17", '"$1"/sgl-full-v17')
+        # Shell functions have their own positional parameters. The fixture
+        # root is preserved in $sys even inside the argument-free function.
+        code = function("read_profile").replace("/sgl-full-v17", '"$sys"/sgl-full-v17')
         code += 'full=no\nread_profile && [ "$full" = "$2" ]\n'
         self.assertEqual(self.run_guard(code, "no").returncode, 0)
         for body in (b"", b"full-v17", b"full-v17\n\n", b"full-v17\n", b"full-v17\n\0"):
             marker = self.put("sgl-full-v17", body)
-            self.assertEqual(self.run_guard(code, "yes").returncode == 0, body == b"full-v17\n")
+            with self.subTest(marker=body):
+                self.assertEqual(self.run_guard(code, "yes").returncode == 0, body == b"full-v17\n")
         marker.unlink()
         marker.symlink_to("missing")
         self.assertNotEqual(self.run_guard(code, "no").returncode, 0)
