@@ -16,5 +16,15 @@
     "vm_unlock_without_usb": "pass",
     "efi_stub": "pass"
   },
-  "hardware": "untested"
+  "hardware": {
+    "boot": "pass",
+    "battery_discharging": "pass",
+    "cpufreq": "pass",
+    "bluetooth_power_on": "pass",
+    "bluetooth_scan": "inconclusive",
+    "third_usb_controller": "starts, no device tested",
+    "usb_storage": "not tested",
+    "rtc": "no stored offset",
+    "ucsi": "fail"
+  }
 }

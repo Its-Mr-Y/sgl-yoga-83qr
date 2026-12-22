@@ -1,6 +1,6 @@
 # Space Grade Linux for Yoga Slim 7x Gen 11 (83QR)
 
-**December 22, 2026:** the encrypted v1.8 system boots from the internal SSD to Xfce. The [hardware kernel](docs/HARDWARE-KERNEL.md) adds USB storage, Bluetooth, battery and CPU scaling drivers. It has passed VM tests and has not been booted on the Yoga.
+**December 22, 2026:** the encrypted v1.8 system boots from the internal SSD to Xfce. The [hardware kernel](docs/HARDWARE-KERNEL.md) adds USB storage, Bluetooth, battery and CPU scaling drivers. It boots on the Yoga with working battery status and CPU scaling. USB-C status and the clock still need work.
 
 The experimental [v1.8 LUKS2 installer](docs/LUKS-XFCE.md) encrypts the installed system and home directories. Its **T** option tests a disposable volume in memory. **I** starts the whole-drive installation dialogue. The earlier v1.7 installer creates an unencrypted filesystem.
 

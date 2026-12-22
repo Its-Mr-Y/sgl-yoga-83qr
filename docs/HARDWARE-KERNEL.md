@@ -1,6 +1,6 @@
 # Hardware kernel for the installed v1.8 system
 
-**Built and tested in QEMU only. Not installed or booted on the Yoga.**
+**Installed on the Yoga and booted from the encrypted SSD on December 22, 2026.** See [results on the Yoga](#results-on-the-yoga).
 
 On December 22, 2026 the encrypted v1.8 system booted from the Yoga's internal SSD to Xfce. A read-only check found the touchpad, keyboard, NVMe and Wi-Fi hardware working. Sound, battery, backlight, Bluetooth, GPU acceleration, USB storage, CPU frequency scaling and the hardware clock had no driver in the v1.8 kernel.
 
@@ -36,9 +36,24 @@ See the [build record](results/hw-build.json).
 | VM: new script with USB drives, reading files over usb-storage and UAS | Pass |
 | VM: new script without USB drives | Pass |
 | Virtual UEFI loads the Yoga kernel, board and initramfs up to `ExitBootServices` | Pass |
-| Any of the new drivers on the Yoga | **Untested** |
 
 The VM uses a separate kernel with the same added drivers. It cannot exercise Bluetooth, the battery, CPU scaling, the clock or the third USB port.
+
+## Results on the Yoga
+
+First boot, checked about four minutes after startup. No failed units and no deferred devices.
+
+| Item | Result |
+| --- | --- |
+| Encrypted unlock, desktop, Wi-Fi interface | Works |
+| Battery | Works while discharging: charge, power, temperature, cycle count. Charger detection not tested |
+| CPU frequency scaling | Works. Both clusters reached their maximum (3.42 and 4.03 GHz) under a short load |
+| Bluetooth | Controller starts, loads firmware early and again from the installed root, and powers on. A scan returned no devices, which is inconclusive. Pairing not tested |
+| Third USB controller | Starts. No device was plugged into it |
+| USB storage | Drivers registered. No drive was attached |
+| Hardware clock | Runs but reads 1970, because it is read-only and no offset is stored. SGL has no NTP client, so the system starts at May 29, 2025 until the time is set |
+| USB-C status (UCSI) | **Fails:** `PPM init failed`. No Type-C ports are reported |
+| `adsp`, `cdsp` | Offline as expected without their firmware |
 
 ## Before installing
 
