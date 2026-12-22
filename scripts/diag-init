@@ -1,0 +1,277 @@
+#!/bin/sh
+# v1.9 read-only SSD diagnostic for the Yoga 83QR. There is no write path in this program.
+# It locks the internal NVMe read-only before any read, then reports whether raw reads
+# of the area the v1.8 installer wrote succeed, and what the kernel logged meanwhile.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 022
+sys=${SGL_DIAG_SYS:-/sys}
+dev=${SGL_DIAG_DEV:-/dev}
+tmp=${SGL_DIAG_TMP:-/tmp}
+drive=nvme0n1
+MiB=1048576
+
+say() { echo "$*"; echo "$*" >> "$tmp/report"; }
+
+stop() {
+    sync
+    poweroff -f
+    while :; do sleep 60; done
+}
+
+fail() {
+    say "SGL-83QR: DIAG-FAIL $1"
+    echo "Nothing was written to the SSD. Press Enter to power off."
+    IFS= read -r answer || sleep 15
+    stop
+}
+
+board() {
+    dt="$sys/firmware/devicetree/base"
+    compat=$(tr '\000' '\n' < "$dt/compatible") || return 1
+    [ "$compat" = "$(printf 'lenovo,yoga-slim7x-gen11\nqcom,mahua')" ] || return 1
+    set -- "$dt"/cpus/cpu@*
+    [ "$#" -eq 12 ] || return 1
+    grep -qx 83QR "$sys/class/dmi/id/product_name" || return 1
+    soc="$dt/soc@0"
+    for node in pcie@1b40000 phy@1b50000; do
+        printf 'okay\000' | cmp -s - "$soc/$node/status" || return 1
+    done
+    for node in pcie@1bf0000 phy@1bf6000 pcie@1c00000 phy@1c06000 pcie@1b80000 phy@1b90000; do
+        printf 'disabled\000' | cmp -s - "$soc/$node/status" || return 1
+    done
+}
+
+find_ssd() {
+    node="$sys/block/$drive"
+    [ -d "$node" ] && [ -b "$dev/$drive" ] || return 1
+    [ "$(cat "$node/removable")" = 0 ] || return 1
+    route=$(readlink -f "$node") || return 1
+    case "$route" in */1b40000.pcie/*/nvme/nvme0/"$drive") ;; *) return 1 ;; esac
+}
+
+lock_readonly() {
+    for path in "$dev/$drive" "$dev/$drive"p*; do
+        [ -b "$path" ] || continue
+        blockdev --setro "$path" || return 1
+        [ "$(blockdev --getro "$path")" = 1 ] || return 1
+    done
+    [ "$(cat "$sys/block/$drive/ro")" = 1 ]
+}
+
+still_readonly() {
+    for path in "$dev/$drive" "$dev/$drive"p*; do
+        [ -b "$path" ] || continue
+        [ "$(blockdev --getro "$path")" = 1 ] || return 1
+    done
+}
+
+# Kernel lines worth seeing, numbered so each test shows only what it caused.
+klog_mark() { mark=$(dmesg | wc -l); }
+klog_since() {
+    dmesg | tail -n "+$((mark + 1))" |
+        grep -Ei 'nvme|blk_|i/o error|buffer i/o|pcie|pci |aer|smmu|iommu|timeout|reset|abort|fault|link' |
+        tail -n "${1:-6}" | cut -c1-118
+}
+
+# One direct (uncached) read. Prints ok, eio or hang. $1 path, $2 byte offset, $3 bytes.
+read_chunk() {
+    rm -f "$tmp/chunk"
+    if timeout -k 5 120 dd if="$1" of="$tmp/chunk" bs="$3" count=1 skip="$2" \
+            iflag=direct,skip_bytes status=none 2> "$tmp/dd.err"; then
+        if [ "$(stat -c %s "$tmp/chunk")" = "$3" ]; then echo ok; else echo short; fi
+    elif [ "$?" -ge 124 ]; then
+        echo hang
+    else
+        echo eio
+    fi
+}
+
+describe_chunk() {
+    if head -c "$1" /dev/zero | cmp -s - "$tmp/chunk"; then echo zeros; return; fi
+    packed=$(gzip -1 -c "$tmp/chunk" | wc -c)
+    if [ "$packed" -ge "$(($1 * 99 / 100))" ]; then echo random-looking; else echo structured; fi
+}
+
+inventory() {
+    nvme="$sys/class/nvme/nvme0"
+    say "SSD     $(cat "$nvme/model" 2>/dev/null)  fw $(cat "$nvme/firmware_rev" 2>/dev/null)  $(( $(cat "$sys/block/$drive/size") / 2097152 )) GiB"
+    say "Queue   max_sectors_kb $(cat "$sys/block/$drive/queue/max_sectors_kb")  max_hw $(cat "$sys/block/$drive/queue/max_hw_sectors_kb")  lbs $(cat "$sys/block/$drive/queue/logical_block_size")"
+    pci=$(readlink -f "$nvme/device" 2>/dev/null)
+    if [ -n "$pci" ] && [ -r "$pci/current_link_speed" ]; then
+        say "Link    $(cat "$pci/current_link_speed") x$(cat "$pci/current_link_width")  (max $(cat "$pci/max_link_speed") x$(cat "$pci/max_link_width"))"
+    fi
+    for part in "$sys/block/$drive/$drive"p*; do
+        [ -d "$part" ] || continue
+        name=$(grep '^PARTNAME=' "$part/uevent" | cut -d= -f2)
+        say "Part    ${part##*/}  start $(cat "$part/start")  $(( $(cat "$part/size") / 2048 )) MiB  ${name:-unnamed}"
+    done
+}
+
+test_gpt() {
+    klog_mark
+    result=$(read_chunk "$dev/$drive" 0 $MiB)
+    if [ "$result" = ok ] && [ "$(dd if="$tmp/chunk" bs=1 skip=512 count=8 status=none)" = "EFI PART" ]; then
+        say "T1 GPT  direct 1 MiB read: ok, GPT header present"
+    else
+        say "T1 GPT  direct 1 MiB read: $result"
+    fi
+    klog_since 3
+}
+
+test_luks() {
+    klog_mark
+    root="$dev/${drive}p2"
+    data=16777216
+    if [ ! -b "$root" ]; then
+        say "T2 LUKS no partition 2 on the SSD; skipping the data-area tests"
+        return 1
+    fi
+    result=$(read_chunk "$root" 0 $MiB)
+    magic=$(dd if="$tmp/chunk" bs=1 count=6 status=none 2>/dev/null | od -An -tx1 | tr -d ' \n')
+    if [ "$result" = ok ] && [ "$magic" = 4c554b53babe ]; then
+        found=$(dd if="$tmp/chunk" bs=4096 skip=1 count=3 status=none | tr -d '\000' |
+                grep -o '"segments":{"0":{[^}]*' | grep -o '"offset":"[0-9]*"' | grep -o '[0-9][0-9]*')
+        [ -n "$found" ] && data=$found
+        say "T2 LUKS header read: ok, LUKS magic present, data offset $data"
+    else
+        say "T2 LUKS header read: $result, magic ${magic:-none} (assuming data offset $data)"
+    fi
+    klog_since 3
+}
+
+# Superblock area: the exact 4 KiB read that a mount performs first, then 4 MiB.
+test_superblock() {
+    klog_mark
+    small=$(read_chunk "$root" "$data" 4096)
+    large=$(read_chunk "$root" "$data" $((4 * MiB)))
+    kind=-
+    [ "$large" = ok ] && kind=$(describe_chunk $((4 * MiB)))
+    say "T3 DATA 4 KiB at data start: $small   4 MiB: $large   content: $kind"
+    klog_since 4
+}
+
+# Sequential scan of the first 1 GiB of the region the installer copied the desktop into.
+scan() {
+    klog_mark
+    size=$1
+    count=$((1024 * MiB / size))
+    bad=0
+    first=-
+    i=0
+    start=$(date +%s)
+    while [ "$i" -lt "$count" ]; do
+        result=$(read_chunk "$root" $((data + i * size)) "$size")
+        i=$((i + 1))
+        if [ "$result" != ok ]; then
+            bad=$((bad + 1))
+            [ "$first" = - ] && first="$(((i - 1) * size / MiB)) MiB ($result)"
+            [ "$bad" -ge 3 ] && break
+        fi
+        [ $((i % 16)) -eq 0 ] && printf '.'
+    done
+    echo
+    seconds=$(($(date +%s) - start))
+    say "$2 scan 1 GiB in $((size / MiB)) MiB reads, max_sectors_kb $(cat "$sys/block/$drive/queue/max_sectors_kb"): $i reads, $bad failed, first failure $first, ${seconds}s"
+    klog_since 5
+    scan_bad=$bad
+}
+
+test_far() {
+    klog_mark
+    line=""
+    total=$(( $(cat "$sys/block/$drive/size") * 512 ))
+    for gib in 1 64 256 512 900; do
+        offset=$((gib * 1024 * MiB))
+        [ "$offset" -lt "$((total - 4 * MiB))" ] || continue
+        line="$line ${gib}G:$(read_chunk "$dev/$drive" "$offset" $((4 * MiB)))"
+    done
+    say "T6 DISK 4 MiB samples across the whole SSD:$line"
+    klog_since 4
+}
+
+verdict() {
+    say ""
+    if [ "$scan_bad" = x ]; then
+        say "VERDICT E: no data partition to test. See T1 and T6 for raw reads."
+    elif [ "$scan_bad" = 0 ] && [ "${small:-}" = ok ] && [ "${large:-}" = ok ]; then
+        if [ "$kind" = random-looking ]; then
+            say "VERDICT A: raw SSD reads work and the encrypted data is on the disk."
+            say "The NVMe path is fine. Suspect dm-crypt or the v1.8 kernel's read path."
+        else
+            say "VERDICT B: raw SSD reads work, but the data area holds $kind data."
+            say "The installer's writes did not land where expected."
+        fi
+    elif [ "${retry_bad:-x}" = 0 ]; then
+        say "VERDICT C: large reads fail, small ones work. Smaller transfers fixed it."
+        say "NVMe/PCIe/IOMMU DMA size problem on this board; not the installer logic."
+    else
+        say "VERDICT D: raw SSD reads fail on the internal NVMe itself."
+        say "This is the PCIe5/NVMe link or driver, before any encryption is involved."
+    fi
+    say "State   controller $(cat "$sys/class/nvme/nvme0/state" 2>/dev/null)  read-only $(cat "$sys/block/$drive/ro")"
+}
+
+menu() {
+    while :; do
+        echo
+        echo "Take a photo of this screen. L kernel log   S shell (SSD stays read-only)   P power off"
+        IFS= read -r choice || stop
+        case "$choice" in
+            l|L) dmesg > "$tmp/kernel.log"
+                 setsid cttyhack less "$tmp/kernel.log" < /dev/tty1 > /dev/tty1 2>&1 ;;
+            s|S) echo "Report: $tmp/report  Kernel log: dmesg.  Type exit to return."
+                 setsid cttyhack sh < /dev/tty1 > /dev/tty1 2>&1
+                 still_readonly || echo "WARNING: the SSD is no longer read-only." ;;
+            p|P) stop ;;
+            *) cat "$tmp/report" ;;
+        esac
+    done
+}
+
+main() {
+    [ "$$" -eq 1 ] || exit 1
+    mount -t devtmpfs devtmpfs /dev || fail dev
+    exec </dev/console >/dev/console 2>&1
+    mount -t proc -o nosuid,nodev,noexec proc /proc || fail proc
+    mount -t sysfs -o nosuid,nodev,noexec sysfs /sys || fail sysfs
+    mount -t tmpfs -o size=64M,mode=0700 tmpfs /tmp || fail tmpfs
+    : > "$tmp/report"
+    board || fail board
+    # The forced kernel command line sets ignore_loglevel. Keep messages in the log, which
+    # each test prints filtered, instead of scrolling them over the results.
+    quiet=/sys/module/printk/parameters/ignore_loglevel
+    if [ -w "$quiet" ]; then echo N > "$quiet" || :; fi
+    dmesg -n 1 || :
+    echo "SGL-83QR: DIAG-PID1"
+    echo "Space Grade Linux | Yoga 83QR | v1.9 read-only SSD diagnostic"
+    echo "Waiting for the internal SSD..."
+    n=0
+    until find_ssd; do
+        [ "$n" -lt 30 ] || fail "no internal NVMe on PCIe5 after 30 s"
+        sleep 1
+        n=$((n + 1))
+    done
+    lock_readonly || fail "could not lock the SSD read-only; stopped before reading"
+    say "SGL-83QR: DIAG-READONLY  all SSD block devices locked read-only"
+    inventory
+    test_gpt
+    retry_bad=x
+    scan_bad=x
+    if test_luks; then
+        test_superblock
+        scan $((16 * MiB)) T4
+        if [ "$scan_bad" != 0 ]; then
+            # Smaller transfers only change the request size, never the disk.
+            echo 128 > "$sys/block/$drive/queue/max_sectors_kb" &&
+                scan $((16 * MiB)) T5 && retry_bad=$scan_bad
+            scan_bad=1
+        fi
+    fi
+    test_far
+    still_readonly || fail "read-only flag changed during the test"
+    verdict
+    echo "SGL-83QR: DIAG-DONE"
+    menu
+}
+
+[ -n "${SGL_DIAG_TEST:-}" ] || main
