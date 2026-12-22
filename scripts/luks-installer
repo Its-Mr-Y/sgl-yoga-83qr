@@ -52,11 +52,11 @@ format_and_open() {
     echo "Enter your disk passphrase twice, then again to unlock. Input is hidden."
     prompt luksFormat --type luks2 --cipher aes-xts-plain64 --key-size 512 --sector-size 512 \
         --pbkdf argon2id --pbkdf-memory 262144 --pbkdf-parallel 2 --hash sha256 \
-        --batch-mode --verify-passphrase "$1" || return 1
-    cryptsetup isLuks --type luks2 "$1" || return 1
-    prompt open --type luks2 --tries 3 "$1" sglroot || return 1
+        --batch-mode --verify-passphrase "$1" || fail luks-format
+    cryptsetup isLuks --type luks2 "$1" || fail luks-header
+    prompt open --type luks2 --tries 3 "$1" sglroot || fail luks-open
     opened=yes
-    confirm_mapping "$1"
+    confirm_mapping "$1" || fail luks-mapping
 }
 
 confirm_mapping() {
@@ -169,7 +169,11 @@ main() {
     mount -t devtmpfs devtmpfs /dev || fail dev
     exec </dev/console >/dev/console 2>&1
     mount -t proc -o nosuid,nodev,noexec proc /proc || fail proc
-    mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys || fail sysfs
+    mount -t sysfs -o nosuid,nodev,noexec sysfs /sys || fail sysfs
+    # The bring-up command line otherwise ignores the console log level.
+    quiet=/sys/module/printk/parameters/ignore_loglevel
+    if [ -w "$quiet" ]; then echo N > "$quiet" || fail console; fi
+    mount -t sysfs -o remount,ro,nosuid,nodev,noexec sysfs /sys || fail sysfs
     mode=$(cat /install-mode) || fail mode
     printf 'luks-v18\n' | cmp -s - /sgl-luks-v18 || fail profile
     board || fail board

@@ -1,5 +1,7 @@
 # Space Grade Linux for Yoga Slim 7x Gen 11 (83QR)
 
+The experimental [v1.8 LUKS2 installer](docs/LUKS-XFCE.md) encrypts the installed system and home directories. Its **T** option tests a disposable volume in memory. **I** starts the whole-drive installation dialogue. The earlier v1.7 installer creates an unencrypted filesystem.
+
 ## December 21, 2026 build results
 
 | File | Verified in the lab | Still to verify on the Yoga |
