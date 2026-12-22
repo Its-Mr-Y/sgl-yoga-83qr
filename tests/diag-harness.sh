@@ -1,6 +1,6 @@
 #!/bin/bash
 # Exercise scripts/diag-init on a loop-backed fake SSD. Root only. CHROOT=<extracted initramfs>
-# runs it with the image's own ARM64 tools (qemu-user binfmt). Modes: real nopart eio-c eio-d.
+# runs it with the image's own ARM64 tools (qemu-user binfmt). Modes: real zeros nopart eio-c eio-d.
 set -euo pipefail
 script=$1
 root=${CHROOT:-}
@@ -9,7 +9,6 @@ work=$(mktemp -d "$root/tmp/diag.XXXX")
 in=${work#"$root"}
 trap '[ -n "$root" ] && umount "$root/dev" 2>/dev/null; losetup -d "$loop" "$l1" "$p2" 2>/dev/null || :; rm -rf "$work"' EXIT
 img=$work/ssd.img
-for d in /dev/loop[0-9]*; do blockdev --setrw "$d" 2>/dev/null || :; done
 truncate -s 3G "$img"
 sfdisk -q "$img" <<EOF
 label: gpt
@@ -19,10 +18,13 @@ EOF
 loop=$(losetup -f --show "$img")
 l1=$(losetup -f --show -o 1048576 --sizelimit 1073741824 "$img")
 p2=$(losetup -f --show -o $((2099200*512)) "$img")
+# Reused loop devices can keep a read-only flag. Touch only the three made here.
+blockdev --setrw "$loop" "$l1" "$p2"
 printf 'test-phrase' | cryptsetup luksFormat -q --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 \
     --key-file - "$p2"
 # Ciphertext-like content for the first 1.1 GiB after the 16 MiB header.
-head -c $((1100 * 1048576)) /dev/urandom | dd of="$p2" bs=4M seek=4 conv=notrunc status=none
+fill=/dev/urandom; [ "${2:-real}" = zeros ] && fill=/dev/zero
+head -c $((1100 * 1048576)) "$fill" | dd of="$p2" bs=4M seek=4 conv=notrunc status=none
 
 mkdir -p "$work/dev" "$work/tmp" "$work/sys/block/nvme0n1/queue" "$work/sys/class/nvme/nvme0"
 ln -s "$loop" "$work/dev/nvme0n1"

@@ -155,6 +155,9 @@ install_encrypted() {
     [ "${digest%% *}" = "$rootsha" ] || return 1
     e2fsck -fp "$target" || [ "$?" = 1 ] || return 1
     resize2fs "$target" || return 1
+    # resize2fs 1.47 can move an orphan-file block without updating its checksum
+    # (seen growing to about 953 GiB). The kernel then refuses the mount with EIO.
+    e2fsck -fp "$target" || [ "$?" = 1 ] || return 1
     mkdir -p /target /esp && mount -t ext4 -o rw "$target" /target || return 1
     grep -qx 'ID=sgl' /target/usr/lib/os-release && [ -x /target/usr/bin/xfce4-session ] || return 1
     verify_wifi && configure_display && configure_account || return 1

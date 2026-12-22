@@ -2,9 +2,7 @@
 
 ## Why this exists
 
-The v1.8 encrypted install on the Yoga stopped with `can't read superblock on /dev/mapper/sglroot`. util-linux mount prints that message for **EIO**: the volume unlocked, but reading it back failed. It failed at `mount -t ext4 ... /target` in `scripts/luks-installer`, the first point where the installer actually read the SSD. Every earlier "verification" (the sha256 readback, `e2fsck`, `resize2fs`, and the 13-byte RAM-trial readback) re-read data the same block device had just written, so those reads came from the page cache. Before December 22 the Yoga's NVMe had only been enumerated read-only. No hardware test had read data back from it.
-
-The installer also set `kernel.printk` to 1, so the kernel's `nvme`/I/O error lines never appeared on screen.
+**Superseded as the first step.** The v1.8 failure was reproduced without an SSD: see [RESIZE-BUG.md](RESIZE-BUG.md). An earlier version of this page blamed SSD read errors hidden by the page cache. That was wrong. Linux drops a block device's cache on last close, so the installer's readback did re-read the device. Use this image only if the fixed installer still reports I/O errors.
 
 This image answers one question without the lost WSL build cache: **do raw reads from the internal SSD fail, or only reads through dm-crypt?**
 
@@ -47,7 +45,7 @@ Menu: **L** pages the full kernel log, **S** opens a shell (the disk stays read-
 ## What has been tested
 
 - `sh -n` and shellcheck.
-- `tests/diag-harness.sh` against a loop-backed fake SSD with a real GPT and LUKS2 header and a random data area. This was run twice: with the host's tools, and inside the extracted image initramfs using its own ARM64 BusyBox, coreutils `dd` and util-linux `blockdev` under qemu-user. It covered the normal path (verdict A) and no partition 2 (E), plus injected EIO for large reads that recover at a smaller request size (C) and for all reads (D). In every run the read-only lock held and the LUKS header was unchanged.
+- `tests/diag-harness.sh` against a loop-backed fake SSD with a real GPT and LUKS2 header and a random data area. This was run twice: with the host's tools, and inside the extracted image initramfs using its own ARM64 BusyBox, coreutils `dd` and util-linux `blockdev` under qemu-user. It covered the normal path (verdict A) and no partition 2 (E), plus injected EIO for large reads that recover at a smaller request size (C) and for all reads (D). Verdict B was checked later with host tools only. The read-only lock held and the LUKS header was unchanged.
 - `build-diag.py` checks the base image hash, the unchanged PCIe5 device tree, kernel and loader, that no disk writer remains, archive readback and the FAT/GPT media audit.
 
-Not tested: booting in QEMU (the kernel and device tree are Yoga-only) or on the Yoga. This image uses the v1.3.1 kernel and device tree. v1.8 used a later kernel with dm-crypt, and a device tree with the PCIe4 Wi-Fi host enabled. So verdict A or B means the next diagnostic should use the v1.8 `SGL.EFI` and `YOGA.DTB` from the v1.8 USB stick.
+Not tested: booting in QEMU (not attempted) or on the Yoga. This image uses the v1.3.1 kernel and device tree. v1.8 used a later kernel with dm-crypt, and a device tree with the PCIe4 Wi-Fi host enabled. So verdict A or B means the next diagnostic should use the v1.8 `SGL.EFI` and `YOGA.DTB` from the v1.8 USB stick.
