@@ -1,0 +1,23 @@
+{
+  "commit": "d3c380647a53d5b8155cea29d8bba320c9ecae92",
+  "variant": "live",
+  "base_img_sha256": "675147098a0c143b6245ced9e7587a6e3db511cdcc91c4ed78c698ae6cde7e83",
+  "rootfs_sha256": "591362e390963b7a2002e262f0b9611dcdad5c7f6eefce9f2f06e52a243be6ac",
+  "tests": {
+    "disabled-pcie": "pass",
+    "live-archive": "pass",
+    "media-readback": "pass"
+  },
+  "entries": 5644,
+  "sha256": {
+    "SGL-83QR-v1.4-Xfce-live.img": "71d4e0a170a38dce21bdbce6000505a71242f1883bafad32ae81605bdc6f5265",
+    "SGL-83QR-v1.4-Xfce-live.iso": "1df1a5bfb60e7954b90101656810551812e17574d890dead132c7c842758b4ac",
+    "EFI/BOOT/BOOTAA64.EFI": "2996321b1d2749a561e32b020c6efbb2e377347ab936c87c71a3f695edd70715",
+    "SGL.EFI": "94d4d2fb0b7f42994ad66e7e5e9f2f66e4d4a504082288592cb08fcd763f038b",
+    "YOGA.DTB": "71b5becd4e78cb8c7e9d92108015b3daf2c0918ac059c348b6bd054fad1003bb",
+    "INITRD.GZ": "f5064a6706bf16787f6ecd0715ad20c455e9874bd2434bacbcb859c13077c020",
+    "SHA256.TXT": "dd1ad8769eadfd090f864e148e24d3801b3e5e22a4fa1963f7075583efa4a646"
+  },
+  "hardware": "untested",
+  "emulation": "untested"
+}

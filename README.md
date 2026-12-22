@@ -1,6 +1,6 @@
 # Space Grade Linux for Yoga Slim 7x Gen 11 (83QR)
 
-**[Xfce live trial in development](docs/LIVE-XFCE.md).** This branch contains unverified source for a temporary desktop. No v1.4 image has been released from this revision.
+**[v1.4 Xfce live desktop](docs/LIVE-XFCE.md)** is ready for a RAM-only hardware trial. The [220 MiB ISO archive](https://github.com/Its-Mr-Y/sgl-yoga-83qr/tree/images/sgl-83qr-v1.4-xfce-live) contains no installation menu. The image and filesystem checks passed. Physical login and shutdown are unverified. Keep Windows and recovery intact.
 
 **[First interactive bare-metal boot confirmed](docs/HARDWARE-TRIAL.md).** The [v1.2 Mahua](docs/V1.2.md) combined preview reached SGL rescue userspace on the 12-core X2E-80-100. The owner demonstrated keyboard input, diagnostics, payload verification and a manual shutdown. The Lenovo 83QR model covers several chips. The earlier 18-core device tree does not match this configuration.
 
