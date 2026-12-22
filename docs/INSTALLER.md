@@ -1,5 +1,7 @@
 # Space Grade Linux Xfce installer for Yoga 83QR
 
+**Historical whole-disk versions only.** For Windows coexistence use [the dedicated v1.5 guide](DUAL-BOOT.md). Never use the following releases for that purpose.
+
 **Experimental whole-drive replacement for the 12-core X2E-80-100 only.** The [owner's hardware trial](HARDWARE-TRIAL.md) validated the v1.2 RAM rescue console, keyboard, checksum and shutdown. It did not test PCIe, NVMe, the display manager, firmware discovery of the internal EFI partition or an installed system. This page describes the v1.3 implementation. Treat a build as unverified until its own result record and checksums are available.
 
 ## v1.3.1 SSD detection trial

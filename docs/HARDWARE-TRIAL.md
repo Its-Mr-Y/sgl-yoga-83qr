@@ -31,3 +31,11 @@ In the next trial, the Yoga displayed the Space Grade Linux Xfce installer with 
 The screen showed a 953 GiB SanDisk NVMe device at `/dev/nvme0n1` and four partitions. All five rows showed `RO 1`. No installation or disk write was observed. Additional SCMI protocol 0x10 and deferred device messages scrolled past the menu. The display was still readable at about 37 seconds of kernel uptime. These messages did not prevent storage discovery. The single successful trial does not establish the root cause of the earlier loss of video.
 
 The photo confirms the menu and read-only state. It cannot demonstrate keyboard response, clean shutdown, a desktop session, physical writes or a subsequent boot from the internal drive. The next useful test is an isolated graphical session in RAM that leaves the Windows and recovery partitions inaccessible. Keep the original installer and recovery paths available.
+
+## v1.4 Xfce ran on the physical Yoga
+
+On December 21 the owner reached Xfce and used the terminal on the internal display. The screen showed Space Grade Linux 0.1 (wone), CPUs 0 through 11 online, approximately 31 GiB of visible memory, no swap and an empty block list. The temperature readings were a snapshot, not a sustained thermal test. The owner confirmed Fn+Space controlled keyboard backlighting and reported that other Fn combinations did not always perform their expected actions.
+
+The live root was in RAM. This test did not exercise persistent login, SSD writes, internal firmware startup or Wi-Fi. The Windows network driver identifies a Qualcomm FastConnect 7800, PCI 17cb:1107. The board describes a WCN7850 on PCIe4. The shipping kernel configuration has CFG80211, MHI_BUS and loadable modules disabled. No ath12k driver, radio firmware or Wi-Fi connection manager was included. The earlier failure with both PCIe4 and PCIe6 enabled does not isolate a cause.
+
+A future wireless test should change one controller at a time on separate live media. Keep the cellular host off, initially leave NVMe off, validate the PCIe4 link and driver prerequisites, and verify the correct firmware and board data before trying association. Keep the offline installer and Windows bootable during that work.

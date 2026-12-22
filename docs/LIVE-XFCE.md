@@ -1,5 +1,7 @@
 # RAM-only Xfce hardware trial
 
+**The owner confirmed an Xfce desktop and terminal on the Yoga.** See [the physical trial](HARDWARE-TRIAL.md) and [v1.5 dual boot](DUAL-BOOT.md).
+
 **v1.4 was built on December 21, 2026 for a physical trial.** See the [v1.3.1 storage trial](HARDWARE-TRIAL.md) for the earlier hardware evidence. This separate live image tests the SGL account setup, graphical login, input devices and shutdown on the internal panel. It does not install SGL.
 
 ## Media and validation

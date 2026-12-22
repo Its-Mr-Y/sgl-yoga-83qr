@@ -1,10 +1,12 @@
 # Space Grade Linux for Yoga Slim 7x Gen 11 (83QR)
 
-**[v1.4 Xfce live desktop](docs/LIVE-XFCE.md)** is ready for a RAM-only hardware trial. The [220 MiB ISO archive](https://github.com/Its-Mr-Y/sgl-yoga-83qr/tree/images/sgl-83qr-v1.4-xfce-live) contains no installation menu. The image and filesystem checks passed. Physical login and shutdown are unverified. Keep Windows and recovery intact.
+**[v1.5 dual boot with Windows](docs/DUAL-BOOT.md)** targets a dedicated 128 GiB SGL partition in the existing gap. The internal firmware boot entry is a separate step. See the [build report](docs/results/v15-build.json). The earlier v1.3 installers erase the entire SSD. Do not use them for dual boot.
+
+**[v1.4 live Xfce](docs/LIVE-XFCE.md)** reached a working Space Grade Linux desktop on the physical 12-core Yoga. The [RAM-only archive](https://github.com/Its-Mr-Y/sgl-yoga-83qr/tree/images/sgl-83qr-v1.4-xfce-live) remains available.
 
 **[First interactive bare-metal boot confirmed](docs/HARDWARE-TRIAL.md).** The [v1.2 Mahua](docs/V1.2.md) combined preview reached SGL rescue userspace on the 12-core X2E-80-100. The owner demonstrated keyboard input, diagnostics, payload verification and a manual shutdown. The Lenovo 83QR model covers several chips. The earlier 18-core device tree does not match this configuration.
 
-This independent port targets a Windows-free native UEFI installation of Space Grade Linux with a graphical workstation and eventually Space ROS. The v1 through v1.2 diagnostic images only run in RAM. Their kernels exclude PCI and NVMe.
+This port targets a native UEFI Space Grade Linux workstation. Keep Windows available through dual-boot validation. The v1 through v1.2 diagnostic images only run in RAM. Their kernels exclude PCI and NVMe.
 
 ## v1.3.1 reached the installer and detected the onboard SSD
 
@@ -14,7 +16,7 @@ The [v1.3 hardware trial](docs/HARDWARE-TRIAL.md) lost video during kernel start
 
 The [v1.3 results and checksums](docs/results/v13-build.json) record an installation on a disposable ARM64 virtual disk, an installed system boot to the LXDM greeter, and separate optical and USB firmware checks. See the [installer guide](docs/INSTALLER.md) for the scope of each test and recovery requirements. The tested ISO is 238 MiB.
 
-**[v1.3 Xfce installer](docs/INSTALLER.md) is experimental.** This is a separate build with PCIe and NVMe. Its text menu offers a whole-drive installation of a graphical SGL system. Confirmation erases Windows, the WSL build environment, data and recovery partitions. The v1.3.1 trial covers read-only storage discovery. Internal boot, a graphical session and recovery still need hardware validation.
+**[v1.3 Xfce installer](docs/INSTALLER.md) is experimental.** This is a separate build with PCIe and NVMe. Its text menu offers a whole-drive installation of a graphical SGL system. Confirmation erases Windows, the WSL build environment, data and recovery partitions. The v1.3.1 trial covers read-only storage discovery. Internal boot, a persistent graphical session and recovery still need hardware validation.
 
 ## Prior v1.2 rescue preview
 
