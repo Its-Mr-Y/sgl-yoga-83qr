@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Build files only. Wait for the preceding Wi-Fi package job, if queued.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cd "$(dirname "$0")/.."
+cache="$HOME/sgl-83qr-build"
+[[ $EUID != 0 && $(uname -m) == aarch64 && -d "$cache/out/v12" ]] ||
+    { echo "Run under the original ARM64 Linux build account."; exit 1; }
+mkdir -p work
+exec 7>"$cache/full-wsl.lock"
+flock -n 7 || { echo "Another full build is active."; exit 1; }
+echo "Checking the full installer scripts and disposable test files." | tee work/full-queue.log
+if [[ -f work/wifi.sha256 ]]; then sha256sum --quiet --strict -c work/wifi.sha256; fi
+SGL_WORK_DIR="$cache" "$cache/venv/bin/python3" -B -m unittest discover -s tests -p 'test_full*.py' \
+    2>&1 | tee -a work/full-queue.log
+echo "Waiting for live Wi-Fi packaging. This build uses only a disposable VM disk." | tee -a work/full-queue.log
+flock -w 14400 "$cache/wifi-finish.lock" true
+flock -w 14400 "$cache/wsl.lock" true
+exec bash scripts/wifi-wsl full

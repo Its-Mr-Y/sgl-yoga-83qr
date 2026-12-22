@@ -1,5 +1,7 @@
 # Space Grade Linux for Yoga Slim 7x Gen 11 (83QR)
 
+**[v1.7 full Xfce installer candidate](docs/FULL-XFCE.md)** targets one unencrypted SGL system on the entire SSD. Installing it erases Windows, WSL, recovery and the 128 GiB reservation. Verify the live radio and the read-only installer menu separately before an erase decision.
+
 **[v1.6 Wi-Fi live trial](docs/WIFI-LIVE.md)** isolates the WCN7850 on PCIe4 in a disposable Xfce desktop. NVMe is disabled. This experiment has no installer and leaves the v1.5 installation path unchanged.
 
 **[v1.5 dual boot with Windows](docs/DUAL-BOOT.md)** targets a dedicated 128 GiB SGL partition in the existing gap. The internal firmware boot entry is a separate step. The [ARM64 installation rehearsal](docs/results/v15-vm.json) reached graphical login with every byte outside the test partition preserved. [Image archive](https://github.com/Its-Mr-Y/sgl-yoga-83qr/tree/images/sgl-83qr-v1.5-xfce-dual) and [build report](docs/results/v15-build.json). The earlier v1.3 installers erase the entire SSD. Do not use them for dual boot.

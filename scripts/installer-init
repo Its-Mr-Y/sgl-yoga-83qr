@@ -7,6 +7,17 @@ sys=/sys
 proc=/proc
 mode=unknown
 writing=no
+full=no
+
+read_profile() {
+    # Only the v1.7 installer archive carries this marker. Reject malformed
+    # files including dangling links, missing LF or extra trailing bytes.
+    if [ -e /sgl-full-v17 ] || [ -L /sgl-full-v17 ]; then
+        [ -f /sgl-full-v17 ] && [ ! -L /sgl-full-v17 ] &&
+            printf 'full-v17\n' | cmp -s - /sgl-full-v17 || return 1
+        full=yes
+    fi
+}
 
 stop() {
     sync
@@ -43,7 +54,22 @@ board() {
             set -- "$dt"/cpus/cpu@*
             [ "$#" -eq 12 ] || return 1
             [ -r "$sys/class/dmi/id/product_name" ] &&
-                grep -qx 83QR "$sys/class/dmi/id/product_name" || return 1 ;;
+                grep -qx 83QR "$sys/class/dmi/id/product_name" || return 1
+            if [ "$full" = yes ]; then
+                soc="$dt/soc@0"
+                set -- "$soc"/pcie@*/linux,pci-domain
+                [ "$#" -eq 4 ] || return 1
+                printf '\000\000\000\004' | cmp -s - "$soc/pcie@1bf0000/linux,pci-domain" &&
+                printf '\000\000\000\005' | cmp -s - "$soc/pcie@1b40000/linux,pci-domain" &&
+                printf '\000\000\000\006' | cmp -s - "$soc/pcie@1c00000/linux,pci-domain" &&
+                printf '\000\000\000\007' | cmp -s - "$soc/pcie@1b80000/linux,pci-domain" || return 1
+                for part in pcie@1bf0000 phy@1bf6000 pcie@1b40000 phy@1b50000; do
+                    printf 'okay\000' | cmp -s - "$soc/$part/status" || return 1
+                done
+                for part in pcie@1c00000 phy@1c06000 pcie@1b80000 phy@1b90000; do
+                    printf 'disabled\000' | cmp -s - "$soc/$part/status" || return 1
+                done
+            fi ;;
         *) return 1 ;;
     esac
 }
@@ -86,10 +112,17 @@ select_disk() {
             echo "$drive" | grep -Eq '^nvme[0-9]+n[1-9][0-9]*$' || return 1
             [ "$blocks" -ge 67108864 ] || return 1
             # Only the onboard PCIe5 root port routed to the SSD on this board.
-            case "$(readlink -f "$node")" in
+            route=$(readlink -f "$node") || return 1
+            case "$route" in
                 */1b40000.pcie/pci0005:00/*/nvme/*/"$drive") ;;
                 *) return 1 ;;
             esac
+            if [ "$full" = yes ]; then
+                # This Yoga has 1,024,209,543,168 bytes in 512-byte sectors.
+                [ "$drive" = nvme0n1 ] && [ "$sector" = 512 ] &&
+                    [ "$blocks" = 2000409264 ] && [ -n "$sequence" ] || return 1
+                case "$route" in */nvme/nvme0/nvme0n1) ;; *) return 1 ;; esac
+            fi
             ctrl=${drive%n*}
             [ "$(cat "$sys/class/nvme/$ctrl/transport")" = pcie ] || return 1
             model=$(cat "$sys/class/nvme/$ctrl/model") || return 1
@@ -106,6 +139,9 @@ select_disk() {
     disk=/dev/$drive
     match_node "$drive" && idle || return 1
     identity="$drive/$sequence/$blocks/$sector/$(cat "$node/dev")"
+    if [ "$full" = yes ] && [ "$mode" = yoga ]; then
+        identity="$identity/$route/$model"
+    fi
 }
 
 verify_payload() {
@@ -116,12 +152,33 @@ verify_payload() {
      sha256sum -c SHA256.TXT)
 }
 
+radio_status() {
+    present=no
+    bound=no
+    phy=no
+    for pci in "$sys"/bus/pci/devices/*; do
+        grep -qsx 0x17cb "$pci/vendor" && grep -qsx 0x1107 "$pci/device" || continue
+        present=yes
+        [ -d "$pci/driver" ] && bound=yes
+        break
+    done
+    set -- "$sys"/class/ieee80211/*
+    [ -d "$1" ] && phy=yes
+    echo "WCN7850 PCI present $present   Driver bound $bound   Wireless PHY $phy"
+}
+
 consent() {
     [ "$mode" = yoga ] || return 1
     login=yoga
     while :; do
         echo
-        echo "Space Grade Linux   |   Xfce   |   Yoga 83QR"
+        if [ "$full" = yes ]; then
+            echo "Space Grade Linux   |   Xfce + Wi-Fi   |   Yoga 83QR v1.7 FULL SSD"
+            radio_status
+            echo "Erases ALL partitions, including WSL and the 128 GiB SGL reservation."
+        else
+            echo "Space Grade Linux   |   Xfce   |   Yoga 83QR"
+        fi
         echo "Internal SSD  $model  $((blocks / 2097152)) GiB  $disk"
         lsblk --bytes --output NAME,SIZE,TYPE,FSTYPE,RO "$disk" || return 1
         echo "I  Install and erase the ENTIRE SSD, including Windows and recovery"
@@ -130,6 +187,9 @@ consent() {
         case "$choice" in i|I) break ;; p|P) stop; return 1 ;; esac
     done
     echo "This permanently deletes all partitions and files, including WSL."
+    if [ "$full" = yes ]; then
+        echo "v1.7 replaces Windows, recovery and the 128 GiB SGL reservation."
+    fi
     echo "Only continue with verified backups, external recovery media and AC power."
     echo "The first build is experimental and unencrypted. Internal boot may fail."
     echo "Type BACKUPS READY to continue. Anything else cancels."
@@ -159,6 +219,7 @@ authorize() {
     board && select_disk && [ "$identity" = "$original" ] &&
         [ "$(blockdev --getro "$disk")" = 1 ] || return 1
     blockdev --setrw "$disk" && [ "$(blockdev --getro "$disk")" = 0 ] || return 1
+    if [ "$full" = yes ]; then board || return 1; fi
     select_disk && [ "$identity" = "$original" ]
 }
 
@@ -195,15 +256,45 @@ check_partitions() {
         [ "$(blockdev --getsize64 "/dev/$rootpart")" -ge "$rootbytes" ] && idle
 }
 
+configure_display() {
+    units=/target/etc/systemd/system
+    first="$units/getty.target.wants/getty@tty1.service"
+    second="$units/getty.target.wants/getty@tty2.service"
+    [ "$(readlink "$units/display-manager.service")" = /usr/lib/systemd/system/lxdm.service ] &&
+        [ "$(readlink "$units/default.target")" = /usr/lib/systemd/system/graphical.target ] &&
+        [ "$(readlink "$second")" = ../../../../usr/lib/systemd/system/getty@.service ] &&
+        grep -qx 'session=/usr/bin/startxfce4' /target/etc/lxdm/lxdm.conf &&
+        grep -qx '/dev/root / ext4 defaults,rw 0 1' /target/etc/fstab || return 1
+    # Yocto re-enabled tty1 after the recipe ran. Give LXDM the same VT as v1.4.
+    if [ -L "$first" ]; then
+        [ "$(readlink "$first")" = /usr/lib/systemd/system/getty@.service ] && rm "$first" || return 1
+    fi
+    [ ! -L "$first" ] && [ ! -e "$first" ]
+}
+
+verify_wifi() {
+    [ -x /target/usr/bin/nmcli ] && [ -x /target/usr/bin/sgl-wifi ] &&
+        [ -x /target/usr/sbin/NetworkManager ] || return 1
+    unit=usr/lib/systemd/system/NetworkManager.service
+    want=/target/etc/systemd/system/multi-user.target.wants/NetworkManager.service
+    [ -s "/target/$unit" ] && [ -L "$want" ] || return 1
+    case "$(readlink "$want")" in "/$unit"|"../../../../$unit") ;; *) return 1 ;; esac
+    for name in amss.bin m3.bin board-2.bin; do
+        fw=/target/usr/lib/firmware/ath12k/WCN7850/hw2.0/$name
+        [ -f "$fw" ] && [ ! -L "$fw" ] && [ -s "$fw" ] || return 1
+    done
+}
+
 vm_graphics_check() {
     [ "$mode" = vm ] && [ "$drive" = vda ] || return 1
     units=/target/etc/systemd/system
     mkdir -p "$units/graphical.target.wants" || return 1
-    cat > "$units/sgl-vm.service" <<'EOF' || return 1
+    cat > "$units/sgl-vm.service" <<EOF || return 1
 [Unit]
 Description=Virtual graphical login readiness
 [Service]
 Type=simple
+Environment=SGL_FULL_V17=$full
 ExecStart=/bin/sh /etc/sgl-vm-check
 StandardOutput=tty
 StandardError=tty
@@ -214,15 +305,18 @@ EOF
 tries=0
 while [ "$tries" -lt 100 ]; do
     if systemctl is-active --quiet graphical.target &&
+        { [ "$SGL_FULL_V17" = no ] || systemctl is-active --quiet NetworkManager.service; } &&
         systemctl is-active --quiet lxdm.service && [ -S /tmp/.X11-unix/X0 ] &&
         grep -qsE '^(Xorg|X)$' /proc/[0-9]*/comm &&
         grep -qs '^lxdm-greeter' /proc/[0-9]*/comm; then
+        if [ "$SGL_FULL_V17" = yes ]; then echo "SGL-83QR: NETWORKMANAGER-ACTIVE"; fi
         echo "SGL-83QR: GRAPHICAL-LOGIN"
         exit 0
     fi
     sleep 1
     tries=$((tries+1))
 done
+if [ "$SGL_FULL_V17" = yes ]; then systemctl status NetworkManager.service --no-pager; fi
 systemctl status lxdm.service --no-pager
 tail -n 18 /var/log/Xorg.0.log
 echo "SGL-83QR: GRAPHICAL-FAIL"
@@ -231,17 +325,30 @@ EOF
     ln -s ../sgl-vm.service "$units/graphical.target.wants/sgl-vm.service"
 }
 
+set_password() {
+    if [ "$full" = yes ]; then
+        setsid cttyhack chroot /target /usr/bin/passwd "$1" </dev/tty1 >/dev/tty1 2>&1
+    else
+        chroot /target /usr/bin/passwd "$1"
+    fi
+}
+
 configure_account() {
     mount --bind /dev /target/dev && mount -t proc proc /target/proc || return 1
-    chroot /target /usr/sbin/useradd -m -s /bin/bash "$login" || return 1
+    shell=/bin/bash
+    if [ "$full" = yes ]; then
+        shell=/usr/bin/bash
+        grep -qx "$shell" /target/etc/shells || return 1
+    fi
+    chroot /target /usr/sbin/useradd -m -s "$shell" "$login" || return 1
     if [ "$mode" = yoga ]; then
         echo "Choose a local password for $login. Typed passwords stay hidden."
-        until chroot /target /usr/bin/passwd "$login"; do
+        until set_password "$login"; do
             echo "Password setup failed. Enter retries, P cancels."
             IFS= read -r retry && [ -z "$retry" ] || return 1
         done
         echo "Choose a separate local administrator password for su."
-        until chroot /target /usr/bin/passwd root; do
+        until set_password root; do
             echo "Password setup failed. Enter retries, P cancels."
             IFS= read -r retry && [ -z "$retry" ] || return 1
         done
@@ -261,6 +368,10 @@ install_system() {
     resize2fs "$target" || return 1
     mkdir -p /target /esp && mount -t ext4 -o rw "$target" /target || return 1
     grep -qx 'ID=sgl' /target/usr/lib/os-release && [ -x /target/usr/bin/xfce4-session ] || return 1
+    if [ "$full" = yes ]; then
+        verify_wifi || return 1
+        configure_display || return 1
+    fi
     configure_account || return 1
     echo SGL83QR-v1 > /target/etc/sgl-83qr-installed || return 1
     sync && umount /target && e2fsck -fn "$target" || return 1
@@ -283,11 +394,19 @@ main() {
     mount -t proc -o ro,nosuid,nodev,noexec proc /proc || fail proc
     mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys || fail sysfs
     mode=$(cat /install-mode) || fail mode
+    read_profile || fail profile
     board || fail board
     echo "SGL-83QR: INSTALLER-PID1"
     for tool in sfdisk blkid blockdev lsblk mkfs.vfat dd e2fsck resize2fs sha256sum cmp chroot; do
         command -v "$tool" >/dev/null || fail "missing $tool"
     done
+    if [ "$full" = yes ]; then
+        command -v rm >/dev/null || fail "missing rm"
+        if [ "$mode" = yoga ]; then
+            command -v setsid >/dev/null && command -v cttyhack >/dev/null &&
+                [ -c /dev/tty1 ] || fail "missing password console"
+        fi
+    fi
     echo "Checking installation files in memory."
     verify_payload || fail payload
     rootbytes=$(stat -c %s /payload/system.ext4) || fail size

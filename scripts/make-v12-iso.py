@@ -77,7 +77,16 @@ WIFI_BOARD = "usr/lib/firmware/ath12k/WCN7850/hw2.0/board-2.bin"
 WIFI_LOADER_SHA = "2996321b1d2749a561e32b020c6efbb2e377347ab936c87c71a3f695edd70715"
 WIFI_DTB_SHA = "ff6ac8d6b315a85c97341ec921985604cf5940ff8c5bb6b89be83a3330d976b4"
 
+FULL_INFO = (
+    "Space Grade Linux | 83QR Mahua | ARM64 UEFI | Xfce full installer v1.7\r\n"
+    "WARNING. Installation erases every partition on the entire internal SSD.\r\n"
+    "Windows, WSL and recovery will be lost. This is an unencrypted system.\r\n"
+    "Experimental. Keep separate recovery media and verified backups.\r\n"
+    "No automatic installation. Use P at the menu to shut down without writing.\r\n"
+).encode("ascii")
+
 METADATA = {
+    "full": (b"SGL_FULL_17", FULL_INFO),
     "wifi": (b"SGL_WIFI_16", WIFI_INFO),
     "candidate": (b"SGL_DUAL_15", CANDIDATE_INFO),
     "live": (b"SGL_XFCE_LIVE14", LIVE_INFO),
@@ -159,6 +168,8 @@ def iso9660(end, extents, installer=False):
         title = b"SPACE GRADE LINUX 83QR XFCE DUAL BOOT INSTALLER"
     if installer == "wifi":
         title = b"SPACE GRADE LINUX 83QR XFCE WIFI LIVE TRIAL"
+    if installer == "full":
+        title = b"SPACE GRADE LINUX 83QR XFCE FULL DISK INSTALLER"
     pvd[574:702] = title.ljust(128)
     pvd[813:847] = b"2026122100000000\0" * 2
     pvd[847:881] = b"0000000000000000\0" * 2
@@ -298,6 +309,40 @@ def check_wifi(files):
     check_wifi_archive(files["INITRD.GZ"])
 
 
+def check_full(files):
+    """Reject relabelled or mixed installers, including the unattended VM version."""
+    manifest = "".join(f"{sha(files[name])}  {name}\n" for name in media["NAMES"])
+    check(files["SHA256.TXT"] == manifest.encode(), "Whole disk media manifest mismatch")
+    here = Path(__file__).resolve().parent
+    full = runpy.run_path(str(here / "full-kernel.py"))
+    check(sha(files["YOGA.DTB"]) == full["DTB_SHA"], "Unexpected Wi-Fi and NVMe board")
+    check(sha(files["EFI/BOOT/BOOTAA64.EFI"]) == WIFI_LOADER_SHA, "Unexpected EFI loader")
+    kernel = files["SGL.EFI"]
+    v1["check_linux"](kernel)
+    wifi = runpy.run_path(str(here / "wifi-kernel.py"))
+    full["validate"](wifi["embedded_config"](kernel).decode())
+    check((wifi["CMD"] + "\0").encode("utf-16le") in kernel, "Unexpected full kernel command line")
+    arc = runpy.run_path(str(here / "installer-archive.py"))
+    entries = arc["scan"](io.BytesIO(files["INITRD.GZ"]))
+    expected = {"init": (here / "installer-init").read_bytes(), "install-mode": b"yoga\n",
+                "sgl-full-v17": b"full-v17\n", "fs-block-size": b"4096\n",
+                "payload/SGL.EFI": kernel, "payload/YOGA.DTB": files["YOGA.DTB"],
+                "payload/BOOTAA64.EFI": files["EFI/BOOT/BOOTAA64.EFI"]}
+    names = ("BOOTAA64.EFI", "SGL.EFI", "YOGA.DTB", "INITRD.GZ", "system.ext4")
+    check({k[8:] for k in entries if k.startswith("payload/")} == set(names) | {"SHA256.TXT"},
+          "Unexpected whole disk payload")
+    expected["payload/SHA256.TXT"] = "".join(
+        f"{entries['payload/' + name][1]}  {name}\n" for name in names).encode()
+    for key, data in expected.items():
+        check(key in entries and entries[key][1] == sha(data), f"Wrong whole disk member {key}")
+    for key in (*expected, "payload/system.ext4", "payload/INITRD.GZ", WIFI_BOARD):
+        head = entries[key][0]
+        check(stat.S_ISREG(int(head[14:22], 16)) and int(head[54:62], 16) > 0,
+              f"Invalid whole disk member {key}")
+    check(int(entries["init"][0][14:22], 16) & 0o111 and "live-root" not in entries,
+          "Unexpected full installer entry point")
+
+
 def verify(disk, raw, installer=False):
     base, sectors = v1["find_esp"](disk)
     check(base == OFFSET and base + sectors*512 == len(raw), "wrong ESP size")
@@ -314,6 +359,8 @@ def verify(disk, raw, installer=False):
         check_candidate(files["INITRD.GZ"])
     if installer == "wifi":
         check_wifi(files)
+    if installer == "full":
+        check_full(files)
     audit["audit"](audit["nodes"](files["YOGA.DTB"]))
     return sha(disk)
 
@@ -325,6 +372,8 @@ def build(raw, installer=False):
         check_candidate(files["INITRD.GZ"])
     if installer == "wifi":
         check_wifi(files)
+    if installer == "full":
+        check_full(files)
     files["README.TXT"] = METADATA[installer][1]
     # Put the ISO file copies after the original ESP so the raw and optical
     # boot paths share the exact tested BPB, FAT chains, offsets and bytes.
@@ -350,6 +399,7 @@ def main():
     kind = parser.add_mutually_exclusive_group()
     kind.add_argument("--live", action="store_true")
     kind.add_argument("--wifi", action="store_true", help="verify and label the v1.6 RAM Wi-Fi trial")
+    kind.add_argument("--full", action="store_true", help="v1.7 whole SSD installation, erases Windows")
     kind.add_argument("--installer", action="store_true")
     kind.add_argument("--ssd-only", action="store_true", help="use v1.3.1 SSD-only installer metadata")
     kind.add_argument("--candidate", action="store_true",
@@ -361,6 +411,8 @@ def main():
         args.installer = "live"
     if args.wifi:
         args.installer = "wifi"
+    if args.full:
+        args.installer = "full"
     if args.ssd_only:
         args.installer = "ssd-only"
     if args.candidate:

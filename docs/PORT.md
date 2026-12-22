@@ -5,7 +5,7 @@
 - Lenovo 83QR, Yoga Slim 7 14Q8Y11 / Yoga Slim 7x Gen 11, 32 GB RAM.
 - Snapdragon X2 Elite X2E-80-100, Qualcomm Oryon, ARM64, 12-core Mahua. The 18-core Glymur variant shares the 83QR model number.
 - Windows reports BIOS `TCCN37WW` dated 2026-05-20. The earlier handoff had an extra W. No firmware change is required by the builder.
-- Goal for this phase is a 128 GiB SGL installation alongside Windows, selected through firmware. Preserve Windows and WSL. Retiring Windows is a future decision.
+- The 128 GiB dual-boot reservation was created and left unformatted. The current target is a full SGL installation replacing Windows. Keep Windows and WSL available for builds and recovery until the separate erase decision.
 
 ## Hardware reference
 

@@ -25,4 +25,4 @@ Keep the v1.5 installer available. Use a spare USB drive if possible. Writing an
 3. Use `nmtui` and **Activate a connection** to join your own network. If the GUI asks for administrator rights, use `nmcli --ask device wifi connect "YOUR_SSID" private yes` with your network name. Enter the password only at the local prompt.
 4. Run `sgl-wifi check` to verify the connected Wi-Fi state and try a DNS lookup for example.com. This does not prove unrestricted internet access. Check that keyboard input, display and shutdown still work. Share only the status output. Do not send passwords, nearby network lists or unfiltered logs.
 
-A successful Wi-Fi-only run is followed by a separate combined PCIe4 and PCIe5 trial before considering changes to the dual-boot installer. Preserve Windows and the unformatted SGL reservation during this test.
+A successful Wi-Fi-only run is followed by a separate combined PCIe4 and PCIe5 trial of the [full installer](FULL-XFCE.md). Preserve Windows and the unformatted SGL reservation during this test.
