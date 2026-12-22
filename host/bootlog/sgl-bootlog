@@ -1,0 +1,32 @@
+#!/bin/sh
+# Save this boot's logs to disk. The journal lives in RAM, so a boot with a black
+# screen leaves nothing behind otherwise. Keeps the last six boots.
+top=/var/lib/sgl-bootlog
+read -r id < /proc/sys/kernel/random/boot_id
+dir=$top/$(date -u +%Y%m%d-%H%M%S)-${id%%-*}
+mkdir -p "$dir" || exit 1
+
+save() {
+    dmesg > "$dir/dmesg"
+    journalctl -b --no-pager > "$dir/journal" 2>&1
+    {
+        echo "## framebuffers"; cat /proc/fb
+        echo "## consoles"; cat /proc/consoles
+        echo "## deferred"; cat /sys/kernel/debug/devices_deferred
+        echo "## drm"; for s in /sys/class/drm/*/status; do echo "$s $(cat "$s")"; done
+    } > "$dir/state" 2>&1
+    cp /var/log/Xorg.0.log "$dir/" 2>/dev/null
+    sync
+}
+
+trap 'save; exit 0' TERM
+# Every 5 seconds for 3 minutes, then once more when the system shuts down.
+n=0
+while [ "$n" -lt 36 ]; do
+    save
+    n=$((n + 1))
+    sleep 5 & wait $!
+done
+ls -d "$top"/*/ | sort -r | tail -n +7 | while read -r old; do rm -r "$old"; done
+sleep infinity & wait $!
+save

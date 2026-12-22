@@ -27,6 +27,15 @@ VM = ("SERIAL_AMBA_PL011", "SERIAL_AMBA_PL011_CONSOLE", "VIRTIO_MENU", "VIRTIO_M
       "PCI_HOST_GENERIC", "USB_PCI", "USB_XHCI_PCI")
 
 
+def patch_source():
+    """Apply kernel/patches to the unpacked tree once. A patch that no longer fits stops the build."""
+    for patch in sorted((HERE.parent / "kernel/patches").glob("*.patch")):
+        marker = SRC / f".applied-{sha256(patch.read_bytes()).hexdigest()}"
+        if not marker.exists():
+            run("patch", "-p1", "--forward", "--fuzz=0", "-d", SRC, "-i", patch)
+            marker.touch()
+
+
 def validate(text, base, virtual=False):
     old, new = v1["settings"](base), v1["settings"](text)
     check("m" not in new.values(), "Loadable modules are forbidden")
@@ -48,6 +57,7 @@ def build(source, virtual):
     digest = sha256(base.encode()).hexdigest()
     check(digest == json.loads(RECORD.read_text())["sha256"]["luks.config"], "Not the v1.8 config")
     v1["source"]()
+    patch_source()
     obj = WORK / ("hw-vm" if virtual else "hw-yoga")
     obj.mkdir(parents=True, exist_ok=True)
     config = obj / ".config"

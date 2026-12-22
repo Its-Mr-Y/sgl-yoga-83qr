@@ -1,0 +1,12 @@
+[Unit]
+Description=Save boot logs to disk
+DefaultDependencies=no
+After=systemd-remount-fs.service var-volatile-lib.service sgl-time-restore.service
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+ExecStart=/usr/local/sbin/sgl-bootlog
+
+[Install]
+WantedBy=sysinit.target

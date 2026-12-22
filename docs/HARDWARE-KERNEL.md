@@ -58,9 +58,22 @@ First boot, checked about four minutes after startup. No failed units and no def
 
 ## Second build: dock, display and sound
 
-`kernel/hardware.txt` now also builds Realtek USB Ethernet, USB audio, the MSM display driver, backlight and the internal audio drivers. It passed the unit and VM unlock tests. The VM exercises none of the new hardware, and the virtual UEFI load test was not repeated. **Not yet tested on the Yoga.** The command line, device tree and initramfs are unchanged, so only `SGL.EFI` differs.
+`kernel/hardware.txt` now also builds Realtek USB Ethernet, USB audio, the MSM display driver, backlight and the internal audio drivers. The command line, device tree and initramfs are unchanged, so only `SGL.EFI` differs.
 
-Internal audio also needs DSP firmware, which is not in this build. To recover from a bad kernel, use the files on the `images/sgl-83qr-recovery` branch.
+First trial on December 22, 2026: the system booted and unlocked, but the built-in panel stayed black. eDP link training failed (`max v_level reached`, `phy poweron failed --> -110`).
+
+`kernel/patches` holds the fix, the version 2 [Glymur eDP PHY series](https://lore.kernel.org/linux-arm-msm/20261207-glymur-edp-phy-v2-0-8248f71f56d2@oss.qualcomm.com/), which was not merged upstream at the time. Second trial, booted from a USB stick: the panel works through `msmdrmfb`, no link training errors were logged and `dp_aux_backlight` appears.
+
+| Item | State in the second trial |
+| --- | --- |
+| Built-in display | Works |
+| Brightness and volume keys | No effect |
+| Dock Ethernet and USB audio | Not yet tested |
+| GPU acceleration | No firmware or userspace |
+| Internal audio | No sound card. Needs DSP firmware |
+| Installed on the boot partition | No |
+
+The VM unlock tests pass but exercise none of the new hardware. To recover from a bad kernel, use the files on the `images/sgl-83qr-recovery` branch. Booting them from a USB stick worked. `host/bootlog` saves each boot's logs to disk.
 
 ## Next kernel build
 
