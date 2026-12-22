@@ -22,7 +22,8 @@ class UnlockContract(unittest.TestCase):
         self.assertNotRegex(HELPERS, r"\b(?:mount|umount|cryptsetup|switch_root|poweroff|exec)\b")
         self.assertIn('terminal="$dev/ttyAMA0"', HELPERS)
         self.assertIn('terminal="$dev/tty1"', HELPERS)
-        self.assertIn('read -r level other < "$proc/sys/kernel/printk"', UNLOCK)
+        self.assertIn('levels=$(cat "$proc/sys/kernel/printk")', UNLOCK)
+        self.assertNotIn('read -r level', UNLOCK)
         self.assertNotRegex(UNLOCK, r"read .*terminal|read .*tty|set -x")
         at = -1
         for step in ('stty -g', 'stty -echo -echonl', 'SGL-83QR: LUKS-UNLOCK',
@@ -31,6 +32,18 @@ class UnlockContract(unittest.TestCase):
             at = UNLOCK.index(step, at + 1)
         self.assertIn("cryptsetup close sglroot", SCRIPT)
         self.assertIn("SGL-83QR: DISK-FAIL", SCRIPT)
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX sh")
+    def test_console_level_without_newline(self):
+        snippet = UNLOCK[UNLOCK.index("levels=$("):UNLOCK.index("settings=$(")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sys/kernel/printk"
+            path.parent.mkdir(parents=True)
+            for raw, number in (("7\t4\t1\t7\n", "7"), ("10\t4\t1\t7", "10"), ("4", "4")):
+                path.write_text(raw)
+                result = subprocess.run(["sh", "-c", 'proc=$1\n' + snippet + 'echo "$level"',
+                                         "test", tmp], capture_output=True, check=True, text=True)
+                self.assertEqual(result.stdout, number + "\n")
 
     def test_only_the_mapper_can_be_mounted(self):
         self.assertEqual(re.findall(r'^(?:\s*)device=(.*)$', SCRIPT, re.M), ['"$dev/$dm"'])

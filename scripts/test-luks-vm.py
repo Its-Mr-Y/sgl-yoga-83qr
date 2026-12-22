@@ -48,7 +48,8 @@ FAIL_STAGES = ("luks-format", "luks-header", "luks-open", "luks-mapping", "trial
                "trial-mount", "trial-guard", "trial-allocate", "trial-cryptsetup", "trial-readback",
                "trial-write", "trial-read", "trial-finish", "partition", "installation",
                "mapper", "terminal", "payload", "board", "mapper-control", "selection", "luks2",
-               "unlock", "mapping", "read-only", "identity", "root-link", "read-write", "recheck")
+               "printk-read", "printk-level", "printk-set", "printk-restore", "tty-state", "tty-echo",
+               "tty-restore", "unlock", "mapping", "read-only", "identity", "root-link", "read-write", "recheck")
 KNOWN_FAILURE = re.compile(rb"SGL-83QR: (?:DISK|INSTALL)-FAIL (" +
                            b"|".join(k.encode() for k in FAIL_STAGES) + rb")(?=[\r\n])")
 

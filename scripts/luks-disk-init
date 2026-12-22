@@ -185,21 +185,24 @@ root_link() {
 }
 
 unlock() {
-    [ -c "$terminal" ] && [ ! -L "$terminal" ] || return 1
-    # Keep printk messages off the password line. Only cryptsetup reads input.
-    read -r level other < "$proc/sys/kernel/printk" && [ -n "$level" ] || return 1
-    settings=$(stty -g < "$terminal") || return 1
-    echo 1 > "$proc/sys/kernel/printk" || return 1
-    if stty -echo -echonl < "$terminal"; then
-        echo "SGL-83QR: LUKS-UNLOCK" > "$terminal"
-        echo "Unlock Space Grade Linux. Typed characters stay hidden." > "$terminal"
-        if setsid cttyhack cryptsetup open --type luks2 --tries 3 "$dev/$part" sglroot \
-                < "$terminal" > "$terminal" 2>&1; then
-            opened=yes
-        fi
+    [ -c "$terminal" ] && [ ! -L "$terminal" ] || fail terminal
+    # sysctl integer vectors can return EOF on a second read. Fetch the
+    # complete value in one buffer instead of reading one byte at a time.
+    levels=$(cat "$proc/sys/kernel/printk") || fail printk-read
+    level=${levels%%[!0-9]*}
+    [ -n "$level" ] || fail printk-level
+    settings=$(stty -g < "$terminal") || fail tty-state
+    echo 1 > "$proc/sys/kernel/printk" || fail printk-set
+    stty -echo -echonl < "$terminal" || fail tty-echo
+    echo "SGL-83QR: LUKS-UNLOCK" > "$terminal"
+    echo "Unlock Space Grade Linux. Typed characters stay hidden." > "$terminal"
+    if setsid cttyhack cryptsetup open --type luks2 --tries 3 "$dev/$part" sglroot \
+            < "$terminal" > "$terminal" 2>&1; then
+        opened=yes
     fi
-    echo "$level" > "$proc/sys/kernel/printk" || return 1
-    stty "$settings" < "$terminal" && [ "$opened" = yes ]
+    stty "$settings" < "$terminal" || fail tty-restore
+    echo "$level" > "$proc/sys/kernel/printk" || fail printk-restore
+    [ "$opened" = yes ]
 }
 
 # Console stays open across devtmpfs relocation.
