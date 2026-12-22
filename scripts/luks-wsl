@@ -16,8 +16,16 @@ esac
    $(findmnt -n -o FSTYPE -T "$SGL_WORK_DIR") == ext4 ]] ||
     { echo "Use the original ARM64 Linux user with the v1.3 build cache."; exit 1; }
 exec 9>"$SGL_WORK_DIR/wsl.lock"
-flock -n 9 || { echo "Another build is active."; exit 1; }
 mkdir -p "$dest"
+if [[ $stage == package ]]; then
+    exec 8>"$SGL_WORK_DIR/luks-package.lock"
+    flock -n 8 || { echo "Packaging already queued or running."; exit 1; }
+    echo "Waiting for the component build. No hardware disks will be passed to the VM." |
+        tee "$dest/luks-queue.log"
+    flock -w 3600 9 || { echo "Build lock timeout."; exit 1; }
+else
+    flock -n 9 || { echo "Another build is active."; exit 1; }
+fi
 exec 3>&1 4>&2
 exec > >(tee "$dest/luks-$stage.log") 2>&1
 logpid=$!
