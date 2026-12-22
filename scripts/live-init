@@ -68,9 +68,11 @@ echo "SGL-83QR: LIVE-RAM-PASS"
 echo "Press Enter to create a temporary login, or P then Enter to power off."
 IFS= read -r choice && [ -z "$choice" ] || stop
 mount --bind /dev /newroot/dev && mount -t proc proc /newroot/proc || fail chroot
-chroot /newroot /usr/sbin/useradd -m -s /bin/bash yoga || fail account
+[ -c /dev/tty1 ] && grep -qx /usr/bin/bash /newroot/etc/shells || fail login
+chroot /newroot /usr/sbin/useradd -m -s /usr/bin/bash yoga || fail account
 echo "Choose a throwaway password for user yoga. Nothing appears while you type."
-until chroot /newroot /usr/bin/passwd yoga; do
+# Let the password utility open a controlling tty even when PID 1 uses /dev/console.
+until setsid cttyhack chroot /newroot /usr/bin/passwd yoga </dev/tty1 >/dev/tty1 2>&1; do
     echo "Password setup failed. Press Enter to retry, P then Enter to shut down."
     IFS= read -r again && [ -z "$again" ] || stop
 done

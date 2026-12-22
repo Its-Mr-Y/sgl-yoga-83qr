@@ -27,7 +27,16 @@ LABEL = "SGL-83QR-v1.4-Xfce-live"
 CHANGES = (base["SSD"], base["PHY"])
 REQUIRED = {"etc/fstab", "usr/lib/systemd/systemd", "usr/bin/startxfce4",
             "usr/bin/xfce4-session", "usr/sbin/useradd", "etc/lxdm/lxdm.conf",
-            "etc/X11/xorg.conf.d/20-yoga.conf", "usr/lib/os-release"}
+            "etc/X11/xorg.conf.d/20-yoga.conf", "usr/lib/os-release",
+            "usr/bin/bash", "usr/bin/passwd", "usr/lib/security/pam_unix.so",
+            "usr/bin/Xorg", "usr/bin/xfce4-panel", "usr/bin/xfwm4", "usr/bin/xfce4-terminal",
+            "usr/libexec/lxdm-greeter-gtk", "etc/lxdm/Xsession", "etc/pam.d/lxdm",
+            "etc/systemd/system/display-manager.service", "etc/systemd/system/default.target",
+            "etc/systemd/system/getty.target.wants/getty@tty2.service",
+            "etc/systemd/system/ctrl-alt-del.target"}
+TTY1 = "etc/systemd/system/getty.target.wants/getty@tty1.service"
+SHUTDOWN = "etc/systemd/system/ctrl-alt-del.target"
+POWER_OFF = b"/usr/lib/systemd/system/poweroff.target"
 
 
 def live_tree(data):
@@ -95,6 +104,23 @@ def live_fstab(data):
     return b"".join(s for s in lines if s != rows[0])
 
 
+def session_file(path, mode, body):
+    """Limit root changes to volatile startup, console choice and a shutdown fallback."""
+    if path == "etc/fstab":
+        check(stat.S_ISREG(mode), "Invalid fstab")
+        return live_fstab(body)
+    if path == TTY1:
+        # The final packaged filesystem re-enabled tty1 after the recipe ran.
+        check(stat.S_ISLNK(mode) and body == b"/usr/lib/systemd/system/getty@.service",
+              "Unexpected tty1 configuration")
+        return None
+    if path == SHUTDOWN:
+        check(stat.S_ISLNK(mode) and body == b"/usr/lib/systemd/system/reboot.target",
+              "Unexpected reboot shortcut")
+        return POWER_OFF
+    return body
+
+
 def archive(original):
     members = runpy.run_path(str(HERE / "live-ext4.py"))["members"]
     buffer = io.BytesIO()
@@ -124,13 +150,15 @@ def archive(original):
                   "Unsupported desktop file")
             if stat.S_ISDIR(mode):
                 directories.add(path)
-            if path == "etc/fstab":
-                check(stat.S_ISREG(mode), "Invalid fstab")
-                body = live_fstab(body)
+            body = session_file(path, mode, body)
+            if body is None:
+                continue
             if stat.S_ISLNK(mode):
                 links[path] = body.decode("utf-8")
             # Each name is self-contained, including aliases of the same inode.
             put("live-root/" + path, mode, uid, gid, body)
+        check(links.get(SHUTDOWN) == POWER_OFF.decode() and "live-root/" + TTY1 not in expected,
+              "Unexpected live console configuration")
         for key in sorted(REQUIRED):
             path = key
             for _ in range(16):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Recreate the v1.3 or v1.3.1 SSD-only Xfce installer from raw IMG parts."""
+"""Recreate a v1.3 installer, v1.3.1 SSD-only installer or v1.4 live ISO from IMG parts."""
 import argparse
 from hashlib import sha256
 import json
@@ -14,25 +14,37 @@ import sys
 HERE = Path(__file__).resolve().parent
 ISO = runpy.run_path(str(HERE / "make-v12-iso.py"))
 SSD_ONLY = globals().get("SSD_ONLY", False)
+LIVE = globals().get("LIVE", False)
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path, default=HERE.parent / "artifacts",
-                        help="directory containing installer-results.json and raw parts")
-    parser.add_argument("--ssd-only", action="store_true", default=SSD_ONLY,
-                        help="use the v1.3.1 SSD-only image and report")
+                        help="directory containing the matching build report and raw parts")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--ssd-only", action="store_true", default=SSD_ONLY,
+                         help="use the v1.3.1 SSD-only image and report")
+    profile.add_argument("--live", action="store_true", default=LIVE,
+                         help="restore the v1.4 RAM-only Xfce desktop")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--img", action="store_true", help="restore the raw IMG instead of the ISO")
     modes.add_argument("--split", type=Path, metavar="IMG", help="create parts from a verified IMG")
     args = parser.parse_args()
     SSD_ONLY = args.ssd_only
+    LIVE = args.live
 
 BASE_IMG_SHA256 = "d5beab20d75d29aa6232553a7fe562058872eee36289e32c051b024312668680"
 INSTALLER = "ssd-only" if SSD_ONLY else True
 IMAGE = "SGL-83QR-v1.3.1-Xfce-installer.img" if SSD_ONLY else "SGL-83QR-v1.3-Xfce-installer.img"
-OPTICAL = IMAGE[:-3] + "iso"
 PART = 8 * 1024**2
 TESTS = ({"dtb-diff": "pass", "payload-comparison": "pass", "media-readback": "pass"}
          if SSD_ONLY else {"vm-install-and-login": "pass", "efi": "pass"})
+if LIVE:
+    if SSD_ONLY:
+        raise ValueError("Specify one image profile")
+    INSTALLER = "live"
+    IMAGE = "SGL-83QR-v1.4-Xfce-live.img"
+    BASE_IMG_SHA256 = "675147098a0c143b6245ced9e7587a6e3db511cdcc91c4ed78c698ae6cde7e83"
+    TESTS = {"disabled-pcie": "pass", "live-archive": "pass", "media-readback": "pass"}
+OPTICAL = IMAGE[:-3] + "iso"
 
 
 def require(ok, why):
@@ -49,13 +61,17 @@ def regular(path, limit):
 
 def report(folder):
     require(folder.is_dir() and not folder.is_symlink(), "Expected an artifacts directory")
-    path = folder / "installer-results.json"
+    path = folder / ("live-results.json" if LIVE else "installer-results.json")
     regular(path, 1024**2)
     doc = json.loads(path.read_text(encoding="utf-8"))
     require(isinstance(doc, dict) and doc.get("tests") == TESTS, "Unexpected installer test results")
-    if SSD_ONLY:
-        require(doc.get("variant") == "ssd-only", "Wrong installer variant")
-        require(doc.get("base_img_sha256") == BASE_IMG_SHA256, "Wrong v1.3 base IMG checksum")
+    if SSD_ONLY or LIVE:
+        require(doc.get("variant") == INSTALLER, "Wrong image variant")
+        require(doc.get("base_img_sha256") == BASE_IMG_SHA256, "Wrong base IMG checksum")
+    if LIVE:
+        require(doc.get("rootfs_sha256") ==
+                "591362e390963b7a2002e262f0b9611dcdad5c7f6eefce9f2f06e52a243be6ac",
+                "Wrong Xfce filesystem")
     hashes = doc.get("sha256")
     for name in (IMAGE, OPTICAL):
         require(isinstance(hashes, dict) and isinstance(hashes.get(name), str)
