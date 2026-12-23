@@ -1,0 +1,107 @@
+#!/usr/bin/python3
+"""Write the Cosmic window border theme and wallpaper under $HOME."""
+import math
+import random
+from pathlib import Path
+import cairo
+
+home = Path.home()
+theme = home / ".themes/Cosmic/xfwm4"
+theme.mkdir(parents=True, exist_ok=True)
+BAR = {"active": "#121b38", "inactive": "#0e152c"}
+EDGE = {"active": "#4f86f7", "inactive": "#343d5c"}
+TEXT = {"active": "#dbe6ff", "inactive": "#6b7ba6"}
+H = 24
+
+
+def xpm(name, rows, colors):
+    body = [f'"{len(rows[0])} {len(rows)} {len(colors)} 1",']
+    body += [f'"{k} c {v}",' for k, v in colors.items()]
+    body += [f'"{row}",' for row in rows]
+    (theme / f"{name}.xpm").write_text("/* XPM */\nstatic char *x[] = {\n" + "\n".join(body)[:-1] + "};\n")
+
+
+def glyph(kind, x, y):
+    u, v = x - 8, y - 8  # an 8 pixel drawing centred in the button
+    if not (0 <= u < 8 and 0 <= v < 8):
+        return False
+    if kind == "close":
+        return u == v or u == 7 - v
+    if kind == "maximize":
+        return u in (0, 7) or v in (0, 7)
+    return v == 6
+
+
+for state in BAR:
+    colors = {".": BAR[state], "e": EDGE[state]}
+    for i in range(1, 6):
+        xpm(f"title-{i}-{state}", ["e" * 4] * 2 + ["." * 4] * (H - 2), colors)
+    xpm(f"top-left-{state}", ["ee"] * 2 + ["ee."[:2]] * (H - 2), colors)
+    xpm(f"top-right-{state}", ["ee"] * H, colors)
+    xpm(f"left-{state}", ["ee"] * 4, colors)
+    xpm(f"right-{state}", ["ee"] * 4, colors)
+    xpm(f"bottom-{state}", ["e" * 4] * 2, colors)
+    xpm(f"bottom-left-{state}", ["ee"] * 2, colors)
+    xpm(f"bottom-right-{state}", ["ee"] * 2, colors)
+
+for kind in ("close", "maximize", "hide"):
+    for state in ("active", "inactive", "prelight", "pressed"):
+        base = "inactive" if state == "inactive" else "active"
+        fill = BAR[base] if state in ("active", "inactive") else ("#b8404f" if kind == "close" else "#2c4480")
+        rows = ["".join("e" if y < 2 else "g" if glyph(kind, x, y) else "." for x in range(24))
+                for y in range(H)]
+        colors = {".": fill, "e": EDGE[base], "g": TEXT[base]}
+        xpm(f"{kind}-{state}", rows, colors)
+        if kind == "maximize":
+            xpm(f"maximize-toggled-{state}", rows, colors)
+
+(theme / "themerc").write_text("".join(f"{k}={v}\n" for k, v in {
+    "active_text_color": TEXT["active"], "inactive_text_color": TEXT["inactive"],
+    "button_offset": 2, "button_spacing": 1, "full_width_title": "true",
+    "title_horizontal_offset": 8, "title_shadow_active": "false", "title_shadow_inactive": "false",
+    "title_vertical_offset_active": 1, "title_vertical_offset_inactive": 1,
+}.items()))
+
+# Wallpaper: deep blue sky, a soft nebula, stars and a planet's lit edge.
+W, Hh = 1920, 1200
+s = cairo.ImageSurface(cairo.FORMAT_RGB24, W, Hh)
+c = cairo.Context(s)
+g = cairo.LinearGradient(0, 0, W * .4, Hh)
+for stop, rgb in ((0, (.020, .030, .085)), (.6, (.040, .070, .170)), (1, (.075, .125, .290))):
+    g.add_color_stop_rgb(stop, *rgb)
+c.set_source(g)
+c.paint()
+random.seed(83)
+
+
+def glow(x, y, r, rgb, a):
+    g = cairo.RadialGradient(x, y, 0, x, y, r)
+    g.add_color_stop_rgba(0, *rgb, a)
+    g.add_color_stop_rgba(1, *rgb, 0)
+    c.set_source(g)
+    c.arc(x, y, r, 0, 2 * math.pi)
+    c.fill()
+
+
+for x, y, r, rgb in ((420, 330, 520, (.18, .25, .62)), (1500, 280, 460, (.10, .38, .68)), (1100, 760, 600, (.20, .16, .52))):
+    glow(x, y, r, rgb, .28)
+for _ in range(900):
+    x, y, size = random.uniform(0, W), random.uniform(0, Hh), random.choice((.5, .7, .7, 1.0, 1.4))
+    c.set_source_rgba(.80, .87, 1, random.uniform(.25, .9))
+    c.arc(x, y, size, 0, 2 * math.pi)
+    c.fill()
+for _ in range(14):
+    glow(random.uniform(0, W), random.uniform(0, Hh * .8), random.uniform(7, 14), (.65, .80, 1), .55)
+cx, cy, r = W * .78, Hh + 1250, 1500
+glow(cx, cy - r + 40, 700, (.30, .55, 1), .22)
+c.set_source_rgb(.018, .030, .078)
+c.arc(cx, cy, r, 0, 2 * math.pi)
+c.fill()
+for width, alpha in ((14, .08), (6, .22), (2, .85)):
+    c.set_line_width(width)
+    c.set_source_rgba(.40, .65, 1, alpha)
+    c.arc(cx, cy, r, 0, 2 * math.pi)
+    c.stroke()
+out = home / ".local/share/backgrounds"
+out.mkdir(parents=True, exist_ok=True)
+s.write_to_png(str(out / "cosmic.png"))

@@ -1,0 +1,17 @@
+/* Cosmic blue accents on top of Adwaita-dark. */
+window.background, dialog { background-color: #0f1730; color: #dbe6ff; }
+headerbar, menubar, toolbar, notebook > header { background-image: none; background-color: #121b38; border-color: #223059; }
+textview text, treeview.view, iconview, entry { background-color: #0b1226; color: #dbe6ff; }
+menu, popover { background-color: #121b38; border: 1px solid #2b3d6e; }
+*:selected, menuitem:hover, .view:selected { background-color: #3d6fd8; color: #ffffff; }
+
+/* Panels as floating bubbles. */
+.xfce4-panel.background { background-color: rgba(14, 22, 46, 0.86); border: 1px solid rgba(110, 160, 255, 0.35); border-radius: 15px; }
+.xfce4-panel button, .xfce4-panel widget, .xfce4-panel box, .xfce4-panel grid { background-color: transparent; }
+.xfce4-panel button { background-image: none; border: none; box-shadow: none; border-radius: 10px; color: #c8d8ff; }
+.xfce4-panel button:hover { background-color: rgba(110, 160, 255, 0.18); }
+/* Workspace numbers: only the active one is filled. */
+.xfce4-panel grid button { min-width: 20px; min-height: 20px; margin: 2px 1px; color: #7f93c4; }
+.xfce4-panel grid button:checked { background-color: #4f86f7; color: #ffffff; font-weight: bold; }
+/* Status plugins run in their own windows: no second bubble inside the bubble. */
+#XfcePanelWindowWrapper.background { background-color: transparent; border: none; border-radius: 0; }

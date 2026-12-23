@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Network indicator
+Exec=/usr/local/bin/sgl-alpine /usr/bin/nm-applet
+OnlyShowIn=XFCE;

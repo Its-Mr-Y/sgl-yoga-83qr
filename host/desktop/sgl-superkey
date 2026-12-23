@@ -1,0 +1,65 @@
+#!/usr/bin/python3
+"""A tap of the Windows key alone opens or closes the application launcher.
+
+It watches key and button events through the X RECORD extension and remembers only whether
+anything else was pressed while the Windows key was down. Nothing is stored or printed.
+"""
+import time
+from Xlib import X, XK, display, protocol
+from Xlib.ext import record, xtest
+from Xlib.protocol import rq
+
+control, data = display.Display(), display.Display()
+root = control.screen().root
+atom = control.intern_atom
+SUPER = {control.keysym_to_keycode(XK.XK_Super_L), control.keysym_to_keycode(XK.XK_Super_R)} - {0}
+pressed_at = None
+
+
+def launcher():
+    listed = root.get_full_property(atom("_NET_CLIENT_LIST"), X.AnyPropertyType)
+    for wid in listed.value if listed else []:
+        win = control.create_resource_object("window", wid)
+        if "Xfce4-appfinder" in (win.get_wm_class() or ()):
+            return win
+
+
+def toggle():
+    win = launcher()
+    if win:
+        event = protocol.event.ClientMessage(window=win, client_type=atom("_NET_CLOSE_WINDOW"),
+                                             data=(32, [0, 2, 0, 0, 0]))
+        root.send_event(event, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+    else:
+        # XFCE already opens the launcher on Alt+F3.
+        keys = [control.keysym_to_keycode(k) for k in (XK.XK_Alt_L, XK.XK_F3)]
+        for code in keys:
+            xtest.fake_input(control, X.KeyPress, code)
+        for code in reversed(keys):
+            xtest.fake_input(control, X.KeyRelease, code)
+    control.sync()
+
+
+def handle(reply):
+    global pressed_at
+    if reply.category != record.FromServer or reply.client_swapped:
+        return
+    raw = reply.data
+    while len(raw):
+        event, raw = rq.EventField(None).parse_binary_value(raw, data.display, None, None)
+        if event.type == X.KeyPress and event.detail in SUPER:
+            pressed_at = time.monotonic()
+        elif event.type in (X.KeyPress, X.ButtonPress):
+            pressed_at = None
+        elif event.type == X.KeyRelease and event.detail in SUPER:
+            if pressed_at is not None and time.monotonic() - pressed_at < 0.6:
+                toggle()
+            pressed_at = None
+
+
+context = data.record_create_context(0, [record.AllClients], [{
+    "core_requests": (0, 0), "core_replies": (0, 0), "ext_requests": (0, 0, 0, 0),
+    "ext_replies": (0, 0, 0, 0), "delivered_events": (0, 0),
+    "device_events": (X.KeyPress, X.ButtonRelease), "errors": (0, 0),
+    "client_started": False, "client_died": False}])
+data.record_enable_context(context, handle)

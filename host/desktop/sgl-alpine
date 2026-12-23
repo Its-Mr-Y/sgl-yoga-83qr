@@ -1,0 +1,12 @@
+#!/bin/sh
+# Run a program from the Alpine tree as the desktop user, without root.
+a=/opt/alpine
+run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+exec $a/lib/ld-musl-aarch64.so.1 --library-path $a/lib:$a/usr/lib $a/usr/bin/bwrap \
+    --ro-bind $a / --dev-bind /dev /dev --proc /proc --ro-bind /sys /sys \
+    --bind "$HOME" "$HOME" --tmpfs /tmp --ro-bind /tmp/.X11-unix /tmp/.X11-unix \
+    --ro-bind /etc/resolv.conf /etc/resolv.conf \
+    --tmpfs /run --ro-bind /run/dbus /run/dbus --bind "$run" "$run" \
+    --setenv PATH /usr/bin:/bin --setenv NO_AT_BRIDGE 1 --setenv XDG_RUNTIME_DIR "$run" \
+    --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$run/bus" \
+    "$@"

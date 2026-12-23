@@ -1,0 +1,164 @@
+#!/usr/bin/python3
+"""Tile up to four windows per workspace: one fills the screen, more split it.
+
+Every window is inset so the wallpaper shows around it. Windows are only rearranged when
+one opens, closes, is minimized or changes workspace.
+"""
+import time
+from Xlib import X, display, protocol, Xutil
+
+d = display.Display()
+root = d.screen().root
+atom = d.intern_atom
+
+
+def prop(win, name):
+    value = win.get_full_property(atom(name), X.AnyPropertyType)
+    return list(value.value) if value else []
+
+
+def send(win, message, data):
+    event = protocol.event.ClientMessage(window=win, client_type=atom(message),
+                                         data=(32, (data + [0] * 5)[:5]))
+    root.send_event(event, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+
+
+def tileable(win):
+    """A normal, resizable window: no dialogs, panels, splash screens or full screen."""
+    if "Xfce4-appfinder" in (win.get_wm_class() or ()):  # the launcher floats
+        return False
+    types = prop(win, "_NET_WM_WINDOW_TYPE")
+    if types and types[0] != atom("_NET_WM_WINDOW_TYPE_NORMAL"):
+        return False
+    state = prop(win, "_NET_WM_STATE")
+    if atom("_NET_WM_STATE_FULLSCREEN") in state or atom("_NET_WM_STATE_SKIP_TASKBAR") in state:
+        return False
+    if win.get_wm_transient_for():
+        return False
+    hints = win.get_wm_normal_hints()
+    if hints and hints.flags & Xutil.PMinSize and hints.flags & Xutil.PMaxSize:
+        if (hints.min_width, hints.min_height) == (hints.max_width, hints.max_height):
+            return False
+    return True
+
+
+# Cells as (column, row, width, height) in halves of the work area, by window count.
+LAYOUTS = {
+    1: [(0, 0, 2, 2)],
+    2: [(0, 0, 1, 2), (1, 0, 1, 2)],
+    3: [(0, 0, 1, 2), (1, 0, 1, 1), (1, 1, 1, 1)],
+    4: [(0, 0, 1, 1), (1, 0, 1, 1), (1, 1, 1, 1), (0, 1, 1, 1)],
+}
+
+
+def free_resize(win):
+    """Drop character-cell resize steps, so that terminals fill their cell exactly."""
+    hints = win.get_full_property(atom("WM_NORMAL_HINTS"), atom("WM_SIZE_HINTS"))
+    if hints and hints.value[0] & Xutil.PResizeInc:
+        values = list(hints.value)
+        values[0] &= ~Xutil.PResizeInc
+        win.change_property(atom("WM_NORMAL_HINTS"), atom("WM_SIZE_HINTS"), 32, values)
+
+
+def move(win, desktop, cell):
+    x0, y0, w, h = prop(root, "_NET_WORKAREA")[desktop * 4:desktop * 4 + 4]
+    column, row, columns, rows = cell
+    send(win, "_NET_WM_STATE", [0, atom("_NET_WM_STATE_MAXIMIZED_VERT"),
+                                atom("_NET_WM_STATE_MAXIMIZED_HORZ"), 2])
+    d.sync()
+    time.sleep(0.1)  # a maximized window reports no border until it is restored
+    left, right, top, bottom = (prop(win, "_NET_FRAME_EXTENTS") or [0] * 4)[:4]
+    width, height = (w - 3 * GAP) // 2, (h - 3 * GAP) // 2
+    # NorthWest gravity, all four values given, sent as a pager.
+    flags = 1 | (0xF << 8) | (2 << 12)
+    want = [x0 + GAP + column * (width + GAP), y0 + GAP + row * (height + GAP),
+            columns * width + (columns - 1) * GAP - left - right,
+            rows * height + (rows - 1) * GAP - top - bottom]
+    # A terminal can restore its character-cell steps during a resize, so check and repeat.
+    for _ in range(4):
+        free_resize(win)
+        send(win, "_NET_MOVERESIZE_WINDOW", [flags] + want)
+        d.sync()
+        time.sleep(0.15)
+        size = win.get_geometry()
+        if (size.width, size.height) == tuple(want[2:]):
+            break
+
+
+def members():
+    """The tileable, unminimized windows of each workspace."""
+    found = {}
+    for wid in prop(root, "_NET_CLIENT_LIST"):
+        win = d.create_resource_object("window", wid)
+        try:
+            win.change_attributes(event_mask=X.PropertyChangeMask)
+            desktop = prop(win, "_NET_WM_DESKTOP")
+            if (desktop and desktop[0] != 0xFFFFFFFF and tileable(win)
+                    and atom("_NET_WM_STATE_HIDDEN") not in prop(win, "_NET_WM_STATE")):
+                found.setdefault(desktop[0], []).append(wid)
+        except Exception as error:
+            print(f"window {wid:#x}: {error}", flush=True)
+    return found
+
+
+def retile(order, arrange=True):
+    """Keep each window's place in line, and rearrange the workspaces whose windows changed."""
+    now = members()
+    for desktop in set(order) | set(now):
+        before, present = order.get(desktop, []), now.get(desktop, [])
+        after = [w for w in before if w in present] + [w for w in present if w not in before]
+        order[desktop] = after
+        # A fifth window and beyond stay where XFCE puts them.
+        if arrange and after[:4] != before[:4]:
+            for wid, cell in zip(after, LAYOUTS.get(min(len(after), 4), [])):
+                move(d.create_resource_object("window", wid), desktop, cell)
+    d.sync()
+
+
+TOP = 40  # pixels kept free for the floating panels
+GAP = 8   # wallpaper showing around every window
+
+
+def reserve():
+    """An empty dock window whose strut keeps windows and desktop icons below the panels."""
+    screen = d.screen()
+    dock = root.create_window(0, 0, 1, 1, 0, screen.root_depth, X.InputOutput, event_mask=0)
+    dock.set_wm_name("sgl-panel-space")
+    cardinal, atoms = atom("CARDINAL"), atom("ATOM")
+    dock.change_property(atom("_NET_WM_WINDOW_TYPE"), atoms, 32, [atom("_NET_WM_WINDOW_TYPE_DOCK")])
+    top = [0, 0, TOP, 0]
+    dock.change_property(atom("_NET_WM_STRUT"), cardinal, 32, top)
+    dock.change_property(atom("_NET_WM_STRUT_PARTIAL"), cardinal, 32,
+                         top + [0, 0, 0, 0, 0, screen.width_in_pixels - 1, 0, 0])
+    dock.map()
+    d.flush()
+    return dock
+
+
+def main():
+    dock = reserve()
+    time.sleep(1)
+    root.change_attributes(event_mask=X.PropertyChangeMask)
+    d.set_error_handler(lambda *args: None)
+    order = {}
+    try:  # the window manager may still be starting at login
+        retile(order)
+    except Exception as error:
+        print(f"retile: {error}", flush=True)
+    watched = {atom(n) for n in ("_NET_CLIENT_LIST", "_NET_WM_STATE", "_NET_WM_DESKTOP")}
+    while True:
+        changed = False
+        # Wait for an event, then let the window manager settle before acting once.
+        while not changed:
+            event = d.next_event()
+            changed = event.type == X.PropertyNotify and event.atom in watched
+        time.sleep(0.25)
+        while d.pending_events():
+            d.next_event()
+        try:
+            retile(order)
+        except Exception as error:
+            print(f"retile: {error}", flush=True)
+
+
+main()

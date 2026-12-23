@@ -1,0 +1,8 @@
+[Configuration]
+FontUseSystem=FALSE
+FontName=JetBrains Mono 12
+Encoding=UTF-8
+MiscDefaultGeometry=110x32
+ColorBackground=#0b1226
+ColorForeground=#dbe6ff
+ColorCursor=#4f86f7

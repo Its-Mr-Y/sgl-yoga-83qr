@@ -1,0 +1,2 @@
+/* SGL has no Adwaita-dark theme folder; point the name at the dark style built into GTK. */
+@import url("resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained-dark.css");

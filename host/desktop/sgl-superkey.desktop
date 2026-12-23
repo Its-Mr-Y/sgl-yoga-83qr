@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Windows key launcher
+Exec=/usr/local/bin/sgl-alpine /usr/bin/python3 /usr/local/lib/sgl/sgl-superkey
+OnlyShowIn=XFCE;

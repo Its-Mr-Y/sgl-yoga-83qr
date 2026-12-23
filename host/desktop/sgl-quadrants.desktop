@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Window quadrants
+Exec=/usr/local/bin/sgl-alpine /usr/bin/python3 /usr/local/lib/sgl/sgl-quadrants
+OnlyShowIn=XFCE;
