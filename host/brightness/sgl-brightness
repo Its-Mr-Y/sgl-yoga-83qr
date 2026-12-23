@@ -1,0 +1,16 @@
+#!/bin/sh
+# sgl-brightness up|down: step the panel backlight by a tenth, never fully off.
+for d in /sys/class/backlight/*; do
+    [ -w "$d/brightness" ] || continue
+    read -r now < "$d/brightness"
+    read -r max < "$d/max_brightness"
+    step=$((max / 10))
+    case "$1" in
+        up) new=$((now + step)) ;;
+        down) new=$((now - step)) ;;
+        *) echo "Usage: sgl-brightness up|down" >&2; exit 2 ;;
+    esac
+    [ "$new" -gt "$max" ] && new=$max
+    [ "$new" -lt $((max / 50)) ] && new=$((max / 50))
+    echo "$new" > "$d/brightness"
+done

@@ -67,13 +67,23 @@ First trial on December 22, 2026: the system booted and unlocked, but the built-
 | Item | State in the second trial |
 | --- | --- |
 | Built-in display | Works |
-| Brightness and volume keys | No effect |
+| Brightness keys | Work with Fn after adding [a shortcut](../host/brightness/README.md) |
+| Volume keys | Not captured. No sound card yet |
 | Dock Ethernet and USB audio | Not yet tested |
 | GPU acceleration | No firmware or userspace |
 | Internal audio | No sound card. Needs DSP firmware |
-| Installed on the boot partition | No |
+| Installed on the boot partition | Yes, on December 22. The next normal boot showed the panel with no link training errors |
 
 The VM unlock tests pass but exercise none of the new hardware. To recover from a bad kernel, use the files on the `images/sgl-83qr-recovery` branch. Booting them from a USB stick worked. `host/bootlog` saves each boot's logs to disk.
+
+## Open graphics issues
+
+**Unresolved.** The black panel is worked around, not settled: the fix depends on patches that were not merged upstream.
+
+- The first display-driver build left the panel black from before the passphrase prompt. The system was still booting and accepting the passphrase.
+- Drop `kernel/patches` only once a kernel release contains the eDP PHY series, then retest.
+- No GPU acceleration: `gen80100_sqe.fw` is not installed and SGL has no graphics libraries for it.
+- External displays have not been tested.
 
 ## Next kernel build
 
