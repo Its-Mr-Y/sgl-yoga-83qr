@@ -15,3 +15,9 @@ menu, popover { background-color: #121b38; border: 1px solid #2b3d6e; }
 .xfce4-panel grid button:checked { background-color: #4f86f7; color: #ffffff; font-weight: bold; }
 /* Status plugins run in their own windows: no second bubble inside the bubble. */
 #XfcePanelWindowWrapper.background { background-color: transparent; border: none; border-radius: 0; }
+/* Thin, dim scroll bars. */
+scrollbar, scrollbar trough { background-color: #0b1226; border: none; }
+scrollbar slider { min-width: 3px; min-height: 24px; margin: 0; border: 1px solid transparent; border-radius: 4px; background-color: #2a3760; }
+scrollbar.horizontal slider { min-width: 24px; min-height: 3px; }
+scrollbar slider:hover, scrollbar slider:active { background-color: #4f86f7; }
+scrollbar button { min-width: 0; min-height: 0; padding: 0; }

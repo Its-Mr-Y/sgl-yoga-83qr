@@ -12,6 +12,7 @@ BAR = {"active": "#121b38", "inactive": "#0e152c"}
 EDGE = {"active": "#4f86f7", "inactive": "#343d5c"}
 TEXT = {"active": "#dbe6ff", "inactive": "#6b7ba6"}
 H = 24
+R = 6  # corner radius
 
 
 def xpm(name, rows, colors):
@@ -32,17 +33,33 @@ def glyph(kind, x, y):
     return v == 6
 
 
+def corner(height, mirror=False, flip=False):
+    """A rounded corner: transparent outside, a 2 pixel edge, then the bar colour."""
+    rows = []
+    for y in range(height):
+        row = ""
+        for x in range(R):
+            if y < R:
+                far = math.hypot(R - x - .5, R - y - .5)
+                row += "n" if far > R else "e" if far > R - 2 else "."
+            else:
+                row += "e" if x < 2 else "."
+        rows.append(row[::-1] if mirror else row)
+    return rows[::-1] if flip else rows
+
+
 for state in BAR:
     colors = {".": BAR[state], "e": EDGE[state]}
     for i in range(1, 6):
         xpm(f"title-{i}-{state}", ["e" * 4] * 2 + ["." * 4] * (H - 2), colors)
-    xpm(f"top-left-{state}", ["ee"] * 2 + ["ee."[:2]] * (H - 2), colors)
-    xpm(f"top-right-{state}", ["ee"] * H, colors)
+    rounded = {**colors, "n": "None"}
+    xpm(f"top-left-{state}", corner(H), rounded)
+    xpm(f"top-right-{state}", corner(H, mirror=True), rounded)
     xpm(f"left-{state}", ["ee"] * 4, colors)
     xpm(f"right-{state}", ["ee"] * 4, colors)
     xpm(f"bottom-{state}", ["e" * 4] * 2, colors)
-    xpm(f"bottom-left-{state}", ["ee"] * 2, colors)
-    xpm(f"bottom-right-{state}", ["ee"] * 2, colors)
+    xpm(f"bottom-left-{state}", corner(R, flip=True), rounded)
+    xpm(f"bottom-right-{state}", corner(R, mirror=True, flip=True), rounded)
 
 for kind in ("close", "maximize", "hide"):
     for state in ("active", "inactive", "prelight", "pressed"):
@@ -104,4 +121,57 @@ for width, alpha in ((14, .08), (6, .22), (2, .85)):
     c.stroke()
 out = home / ".local/share/backgrounds"
 out.mkdir(parents=True, exist_ok=True)
+
+
+def satellite(x, y, angle):
+    """A small original satellite: a bus, two solar wings and a dish."""
+    c.save()
+    c.translate(x, y)
+    c.rotate(angle)
+
+    def box(left, top, width, height, fill):
+        c.rectangle(left, top, width, height)
+        c.set_source_rgb(*fill)
+        c.fill_preserve()
+        c.set_source_rgba(.62, .76, 1, .9)
+        c.set_line_width(1.5)
+        c.stroke()
+
+    c.set_source_rgb(.55, .64, .85)
+    c.set_line_width(3)
+    c.move_to(-60, 0)
+    c.line_to(60, 0)
+    c.stroke()
+    for start in (-150, 60):  # solar wings, three by two cells each
+        for i in range(3):
+            for j in range(2):
+                box(start + i * 30, -30 + j * 30, 30, 30, (.09, .17, .42))
+    box(-28, -34, 56, 68, (.70, .76, .90))
+    box(-28, -8, 56, 16, (.42, .49, .70))
+    c.move_to(0, 34)  # dish on a short mast
+    c.line_to(0, 52)
+    c.set_source_rgb(.55, .64, .85)
+    c.set_line_width(3)
+    c.stroke()
+    c.arc(0, 78, 26, math.pi * 1.15, math.pi * 1.85)
+    c.close_path()
+    c.set_source_rgb(.80, .85, .96)
+    c.fill()
+    c.move_to(0, 62)
+    c.line_to(0, 76)
+    c.stroke()
+    c.arc(0, 78, 3.5, 0, 2 * math.pi)
+    c.set_source_rgb(.45, .70, 1)
+    c.fill()
+    c.restore()
+
+
+satellite(1500, 390, -0.38)
+
+# The Space Grade Linux logo, if it has been saved next to the wallpaper (not kept in this repo).
+logo_file = out / "sgl-logo.png"
+if logo_file.exists():
+    logo = cairo.ImageSurface.create_from_png(str(logo_file))
+    c.set_source_surface(logo, (W - logo.get_width()) // 2, 500 - logo.get_height() // 2)
+    c.paint_with_alpha(.9)
 s.write_to_png(str(out / "cosmic.png"))
