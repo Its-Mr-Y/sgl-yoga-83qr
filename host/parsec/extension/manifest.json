@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "SGL Parsec software decoding",
+  "version": "1.0",
+  "content_scripts": [{
+    "matches": ["https://web.parsec.app/*"],
+    "js": ["decoder.js"],
+    "run_at": "document_start",
+    "world": "MAIN"
+  }]
+}

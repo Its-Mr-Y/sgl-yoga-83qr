@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Parsec
+Comment=Remote Desktop
+Icon=network-workgroup
+Exec=/home/yoga/.local/bin/parsec-launch
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupNotify=false

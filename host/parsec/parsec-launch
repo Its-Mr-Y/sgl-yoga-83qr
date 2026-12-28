@@ -1,0 +1,13 @@
+#!/bin/sh
+# Parsec web client in Alpine's Chromium, run as the desktop user.
+run=$HOME/.local/bin/sgl-desktop-alpine   # works before box has mounted /home into Alpine
+[ -x "$run" ] || run=/usr/local/bin/sgl-alpine
+mkdir -p "$HOME/.local/state/sgl"
+# gl-egl: the X server has no GLX. disable-gpu-sandbox: it kills musl's pwritev2 call.
+# Web pages stay sandboxed.
+# The extension asks for software video decoding; Parsec insists on hardware otherwise.
+exec "$run" /usr/bin/chromium \
+    --user-data-dir="$HOME/.config/parsec-browser" --no-first-run --ozone-platform=x11 \
+    --ignore-gpu-blocklist --use-gl=angle --use-angle=gl-egl --disable-gpu-sandbox --enable-logging=stderr \
+    --load-extension="$HOME/.local/share/sgl-parsec-decoder" \
+    --app=https://web.parsec.app >"$HOME/.local/state/sgl/parsec.log" 2>&1
