@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Lenovo Yoga Slim 7x Gen 11 (83QR, X2E-80-100 Mahua) — CPU BWMON Performance Overlay
+ *
+ * Ensures the two Mahua CPU cluster bandwidth monitors (&bwmon_cluster0 at
+ * pmu@100c400 and &bwmon_cluster1 at pmu@100d400) are enabled with their
+ * validated MASTER_APPSS_PROC -> SLAVE_EBI1 active-only interconnect path and
+ * Qualcomm's stock 12-level cpu_bwmon_opp_table (800000..21332000 kB/s).
+ *
+ * Notes:
+ * - mahua.dtsi deletes &bwmon_cluster2 (12-core 2x6 SKU); only cluster0 and
+ *   cluster1 exist on X2E-80-100.
+ * - Requires CONFIG_QCOM_ICC_BWMON=y in the kernel to bind qcom,sdm845-bwmon.
+ * - Hardware DDR/LLCC/NoC corners remain capped at XBL/AOP trained JEDEC
+ *   limits via RPMh (&apps_bcm_voter); this overlay enables dynamic CPU
+ *   bandwidth voting up to Qualcomm's 21332000 kB/s table ceiling.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/interconnect/qcom,glymur-rpmh.h>
+#include <dt-bindings/interconnect/qcom,icc.h>
+
+&bwmon_cluster0 {
+	status = "okay";
+	interconnects = <&hsc_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+			 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ACTIVE_ONLY>;
+	operating-points-v2 = <&cpu_bwmon_opp_table>;
+};
+
+&bwmon_cluster1 {
+	status = "okay";
+	interconnects = <&hsc_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+			 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ACTIVE_ONLY>;
+	operating-points-v2 = <&cpu_bwmon_opp_table>;
+};
+
+&cpu_bwmon_opp_table {
+	status = "okay";
+};
