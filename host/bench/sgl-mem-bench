@@ -1,0 +1,731 @@
+#!/usr/bin/env python3
+"""sgl-mem-bench — Zero-dependency STREAM-style + pointer-chase memory benchmark.
+
+Installed as: /usr/local/bin/sgl-mem-bench (0755)
+
+Engines:
+  c       Compiles an embedded C99 + pthread shared library via cc/gcc/clang to
+          measure genuine hardware LPDDR5X bandwidth (copy/scale/add/triad) and
+          cache-defeating Sattolo pointer-chase latency without Python overhead.
+  python  Pure Python stdlib fallback (libc.memcpy for native single/multi-thread
+          copy bandwidth plus array('d')/array('I') loops for scale/add/triad and
+          pointer-chase). Clearly marked in JSON output as interpreter-bound for
+          the Python loop kernels.
+  auto    Uses 'c' when a working C compiler is found on PATH/$CC, else 'python'.
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+from collections import deque
+import ctypes
+from datetime import datetime, timezone
+import json
+import mmap
+import os
+from pathlib import Path
+import platform
+import random
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+SCHEMA_VERSION = 1
+
+C_SOURCE = r"""
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+typedef struct {
+    const double *a;
+    const double *b;
+    double *c;
+    double *out_a;
+    double scalar;
+    size_t start;
+    size_t end;
+    int op; /* 0=copy, 1=scale, 2=add, 3=triad */
+} stream_task_t;
+
+static void *stream_worker(void *arg) {
+    stream_task_t *t = (stream_task_t *)arg;
+    size_t i;
+    const size_t start = t->start;
+    const size_t end = t->end;
+    const double scalar = t->scalar;
+    const double *a = t->a;
+    const double *b = t->b;
+    double *c = t->c;
+    double *out_a = t->out_a;
+
+    switch (t->op) {
+    case 0: /* copy: c[i] = a[i] */
+        for (i = start; i < end; i++) {
+            c[i] = a[i];
+        }
+        break;
+    case 1: /* scale: b_mut[i] = scalar * c[i] (passed via out_a) */
+        for (i = start; i < end; i++) {
+            out_a[i] = scalar * c[i];
+        }
+        break;
+    case 2: /* add: c[i] = a[i] + b[i] */
+        for (i = start; i < end; i++) {
+            c[i] = a[i] + b[i];
+        }
+        break;
+    case 3: /* triad: out_a[i] = b[i] + scalar * c[i] */
+        for (i = start; i < end; i++) {
+            out_a[i] = b[i] + scalar * c[i];
+        }
+        break;
+    }
+    return NULL;
+}
+
+int sgl_run_stream_op(double *a, double *b, double *c, size_t n, double scalar,
+                      int op, int threads) {
+    if (threads <= 1 || n < (size_t)threads * 1024) {
+        stream_task_t single = {a, b, c, (op == 1 ? b : a), scalar, 0, n, op};
+        stream_worker(&single);
+        return 0;
+    }
+    pthread_t *tids = (pthread_t *)calloc((size_t)threads, sizeof(pthread_t));
+    stream_task_t *tasks = (stream_task_t *)calloc((size_t)threads, sizeof(stream_task_t));
+    if (!tids || !tasks) {
+        free(tids);
+        free(tasks);
+        return -1;
+    }
+    size_t chunk = n / (size_t)threads;
+    for (int t = 0; t < threads; t++) {
+        size_t s = (size_t)t * chunk;
+        size_t e = (t == threads - 1) ? n : (size_t)(t + 1) * chunk;
+        tasks[t].a = a;
+        tasks[t].b = b;
+        tasks[t].c = c;
+        tasks[t].out_a = (op == 1) ? b : a;
+        tasks[t].scalar = scalar;
+        tasks[t].start = s;
+        tasks[t].end = e;
+        tasks[t].op = op;
+        if (pthread_create(&tids[t], NULL, stream_worker, &tasks[t]) != 0) {
+            for (int j = 0; j < t; j++) {
+                pthread_join(tids[j], NULL);
+            }
+            free(tids);
+            free(tasks);
+            return -2;
+        }
+    }
+    for (int t = 0; t < threads; t++) {
+        pthread_join(tids[t], NULL);
+    }
+    free(tids);
+    free(tasks);
+    return 0;
+}
+
+uint64_t sgl_pointer_chase(const uint32_t *next_idx, uint64_t steps) {
+    uint32_t idx = 0;
+    for (uint64_t i = 0; i < steps; i++) {
+        idx = next_idx[idx];
+    }
+    return (uint64_t)idx;
+}
+"""
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def _read_bracketed(path: Path) -> str | None:
+    txt = _read_text(path)
+    if txt is None:
+        return None
+    if "[" in txt and "]" in txt:
+        start = txt.find("[") + 1
+        end = txt.find("]", start)
+        if end > start:
+            return txt[start:end]
+    return txt
+
+
+def collect_telemetry(sysfs: Path = Path("/sys"), procfs: Path = Path("/proc")) -> dict:
+    """Collect read-only platform, memory, BWMON, ZRAM, THP, and VM telemetry."""
+    meminfo: dict[str, int] = {}
+    mem_txt = _read_text(procfs / "meminfo")
+    if mem_txt:
+        for line in mem_txt.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].endswith(":") and parts[1].isdigit():
+                meminfo[parts[0][:-1]] = int(parts[1])
+
+    dt_compat: list[str] = []
+    compat_path = sysfs / "firmware/devicetree/base/compatible"
+    try:
+        raw = compat_path.read_bytes()
+        dt_compat = [p.decode("ascii", errors="replace") for p in raw.split(b"\0") if p]
+    except OSError:
+        pass
+
+    bwmon_dt = {}
+    for addr in ("100c400", "100d400", "100e400"):
+        node = sysfs / "firmware/devicetree/base/soc@0" / f"pmu@{addr}"
+        if node.is_dir():
+            st = _read_text(node / "status")
+            bwmon_dt[f"pmu@{addr}"] = st.rstrip("\0") if st else "present"
+        else:
+            bwmon_dt[f"pmu@{addr}"] = "absent"
+
+    icc_bound: list[str] = []
+    drv_dir = sysfs / "bus/platform/drivers/qcom-bwmon"
+    if drv_dir.is_dir():
+        for entry in sorted(drv_dir.iterdir()):
+            if "bwmon" in entry.name or "pmu" in entry.name:
+                icc_bound.append(entry.name)
+
+    devfreq: dict[str, dict[str, str | None]] = {}
+    df_dir = sysfs / "class/devfreq"
+    if df_dir.is_dir():
+        for entry in sorted(df_dir.iterdir()):
+            if entry.is_dir():
+                devfreq[entry.name] = {
+                    "governor": _read_text(entry / "governor"),
+                    "cur_freq": _read_text(entry / "cur_freq"),
+                }
+
+    zram = {"present": False}
+    z_dir = sysfs / "block/zram0"
+    if z_dir.is_dir():
+        swaps = _read_text(procfs / "swaps") or ""
+        zram = {
+            "present": True,
+            "disksize_bytes": int(_read_text(z_dir / "disksize") or 0),
+            "comp_algorithm": _read_bracketed(z_dir / "comp_algorithm"),
+            "active_swap": any(ln.startswith("/dev/zram0 ") or ln.startswith("/dev/zram0\t")
+                               for ln in swaps.splitlines()),
+        }
+
+    thp_dir = sysfs / "kernel/mm/transparent_hugepage"
+    thp = {
+        "enabled": _read_bracketed(thp_dir / "enabled"),
+        "defrag": _read_bracketed(thp_dir / "defrag"),
+        "shmem_enabled": _read_bracketed(thp_dir / "shmem_enabled"),
+    }
+
+    vm = {}
+    for name in (
+        "swappiness", "page-cluster", "watermark_boost_factor",
+        "watermark_scale_factor", "min_free_kbytes", "compaction_proactiveness",
+    ):
+        val = _read_text(procfs / "sys/vm" / name)
+        vm[name.replace("-", "_")] = int(val) if val and val.isdigit() else val
+    lru = _read_text(sysfs / "kernel/mm/lru_gen/enabled")
+    vm["lru_gen_enabled"] = lru
+
+    return {
+        "machine": {
+            "arch": platform.machine(),
+            "node": platform.node(),
+            "kernel_release": platform.release(),
+            "cpu_count": os.cpu_count() or 1,
+            "python_version": platform.python_version(),
+        },
+        "board_compatible": dt_compat,
+        "memory": {
+            "mem_total_kb": meminfo.get("MemTotal"),
+            "mem_available_kb": meminfo.get("MemAvailable"),
+            "anon_hugepages_kb": meminfo.get("AnonHugePages"),
+        },
+        "tuning_state": {
+            "bwmon_dt": bwmon_dt,
+            "icc_bwmon_bound": icc_bound,
+            "devfreq": devfreq,
+            "zram": zram,
+            "thp": thp,
+            "vm": vm,
+        },
+    }
+
+
+def _find_compiler() -> str | None:
+    cc_env = os.environ.get("CC")
+    if cc_env:
+        found = shutil.which(cc_env)
+        if found:
+            return found
+    for candidate in ("cc", "gcc", "clang"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return None
+
+
+def _summarize_times(times_s: list[float], bytes_per_iter: int) -> dict:
+    best_s = min(times_s)
+    med_s = statistics.median(times_s)
+    worst_s = max(times_s)
+    return {
+        "bytes_per_iter": bytes_per_iter,
+        "min_s": round(best_s, 6),
+        "median_s": round(med_s, 6),
+        "max_s": round(worst_s, 6),
+        "best_gbps": round((bytes_per_iter / best_s) / 1e9, 3) if best_s > 0 else 0.0,
+        "median_gbps": round((bytes_per_iter / med_s) / 1e9, 3) if med_s > 0 else 0.0,
+    }
+
+
+def _build_sattolo_indices(num_nodes: int, stride_elems: int, seed: int) -> array.array:
+    """Create a single-cycle random permutation at cache-line stride."""
+    # Sattolo's algorithm creates one Hamiltonian cycle of length num_nodes.
+    rng = random.Random(seed)
+    perm = list(range(num_nodes))
+    for i in range(num_nodes - 1, 0, -1):
+        j = rng.randrange(i)
+        perm[i], perm[j] = perm[j], perm[i]
+
+    table = array.array("I", [0]) * (num_nodes * stride_elems)
+    for idx, nxt in enumerate(perm):
+        table[idx * stride_elems] = nxt * stride_elems
+    return table
+
+
+def _run_c_engine(
+    compiler: str,
+    array_mb: float,
+    threads: int,
+    iterations: int,
+    warmup: int,
+    scalar: float,
+    chase_mb: float,
+    chase_stride: int,
+    chase_steps: int,
+    seed: int,
+) -> dict:
+    n_elems = max(1024, int((array_mb * 1024 * 1024) // 8))
+    nbytes = n_elems * 8
+
+    with tempfile.TemporaryDirectory(prefix="sgl_mem_bench_") as td:
+        tdir = Path(td)
+        src = tdir / "bench.c"
+        so = tdir / "bench.so"
+        src.write_text(C_SOURCE, encoding="utf-8")
+        proc = subprocess.run(
+            [compiler, "-O3", "-std=c99", "-fPIC", "-shared", "-pthread", str(src), "-o", str(so)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"C compiler failed ({compiler}): {proc.stderr.strip()}")
+
+        lib = ctypes.CDLL(str(so))
+        lib.sgl_run_stream_op.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_double,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        lib.sgl_run_stream_op.restype = ctypes.c_int
+        lib.sgl_pointer_chase.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        lib.sgl_pointer_chase.restype = ctypes.c_uint64
+
+        mm_a = mmap.mmap(-1, nbytes)
+        mm_b = mmap.mmap(-1, nbytes)
+        mm_c = mmap.mmap(-1, nbytes)
+        try:
+            ptr_a = ctypes.addressof(ctypes.c_char.from_buffer(mm_a))
+            ptr_b = ctypes.addressof(ctypes.c_char.from_buffer(mm_b))
+            ptr_c = ctypes.addressof(ctypes.c_char.from_buffer(mm_c))
+
+            # Fault pages in before timing so page-fault latency doesn't skew iteration 0.
+            ctypes.memset(ptr_a, 0x01, nbytes)
+            ctypes.memset(ptr_b, 0x02, nbytes)
+            ctypes.memset(ptr_c, 0x03, nbytes)
+
+            ops = [
+                ("copy", 0, 2 * nbytes),
+                ("scale", 1, 2 * nbytes),
+                ("add", 2, 3 * nbytes),
+                ("triad", 3, 3 * nbytes),
+            ]
+            stream_results = {}
+            for name, op_id, bytes_iter in ops:
+                for _ in range(warmup):
+                    rc = lib.sgl_run_stream_op(ptr_a, ptr_b, ptr_c, n_elems, scalar, op_id, threads)
+                    if rc != 0:
+                        raise RuntimeError(f"sgl_run_stream_op({name}) failed with rc={rc}")
+                samples: list[float] = []
+                for _ in range(iterations):
+                    t0 = time.perf_counter()
+                    rc = lib.sgl_run_stream_op(ptr_a, ptr_b, ptr_c, n_elems, scalar, op_id, threads)
+                    t1 = time.perf_counter()
+                    if rc != 0:
+                        raise RuntimeError(f"sgl_run_stream_op({name}) failed with rc={rc}")
+                    samples.append(t1 - t0)
+                stream_results[name] = _summarize_times(samples, bytes_iter)
+        finally:
+            mm_a.close()
+            mm_b.close()
+            mm_c.close()
+
+        stride_elems = max(1, chase_stride // 4)
+        chase_bytes = max(stride_elems * 4 * 64, int(chase_mb * 1024 * 1024))
+        num_nodes = chase_bytes // (stride_elems * 4)
+        table = _build_sattolo_indices(num_nodes, stride_elems, seed)
+        buf_ptr, _ = table.buffer_info()
+
+        # Warmup chase
+        _ = lib.sgl_pointer_chase(buf_ptr, min(chase_steps, 10000))
+        t0 = time.perf_counter()
+        sink = lib.sgl_pointer_chase(buf_ptr, chase_steps)
+        t1 = time.perf_counter()
+        elapsed = t1 - t0
+        ns_per_step = (elapsed * 1e9) / chase_steps if chase_steps > 0 else 0.0
+
+        return {
+            "engine": "c-native",
+            "compiler": compiler,
+            "stream": stream_results,
+            "pointer_chase": {
+                "working_set_mb": round((num_nodes * stride_elems * 4) / (1024 * 1024), 3),
+                "stride_bytes": stride_elems * 4,
+                "nodes": num_nodes,
+                "steps": chase_steps,
+                "elapsed_s": round(elapsed, 6),
+                "latency_ns": round(ns_per_step, 3),
+                "sink": int(sink),
+            },
+        }
+
+
+def _libc_memcpy():
+    libc = ctypes.CDLL(None)
+    fn = libc.memcpy
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    fn.restype = ctypes.c_void_p
+    return fn
+
+
+def _run_libc_copy(memcpy_fn, dst_ptr: int, src_ptr: int, nbytes: int, threads: int) -> float:
+    if threads <= 1 or nbytes < threads * 4096:
+        t0 = time.perf_counter()
+        memcpy_fn(dst_ptr, src_ptr, nbytes)
+        return time.perf_counter() - t0
+
+    chunk = (nbytes // threads) & ~63
+    errs: list[BaseException] = []
+
+    def worker(off: int, sz: int) -> None:
+        try:
+            memcpy_fn(dst_ptr + off, src_ptr + off, sz)
+        except BaseException as exc:  # pragma: no cover
+            errs.append(exc)
+
+    workers = []
+    for t in range(threads):
+        off = t * chunk
+        sz = (nbytes - off) if t == threads - 1 else chunk
+        th = threading.Thread(target=worker, args=(off, sz))
+        workers.append(th)
+
+    t0 = time.perf_counter()
+    for th in workers:
+        th.start()
+    for th in workers:
+        th.join()
+    t1 = time.perf_counter()
+    if errs:
+        raise errs[0]
+    return t1 - t0
+
+
+def _run_python_engine(
+    array_mb: float,
+    threads: int,
+    iterations: int,
+    warmup: int,
+    scalar: float,
+    chase_mb: float,
+    chase_stride: int,
+    chase_steps: int,
+    seed: int,
+) -> dict:
+    n_elems = max(1024, int((array_mb * 1024 * 1024) // 8))
+    nbytes = n_elems * 8
+
+    # Native libc.memcpy bandwidth probe (always available on POSIX without cc)
+    memcpy_fn = _libc_memcpy()
+    mm_src = mmap.mmap(-1, nbytes)
+    mm_dst = mmap.mmap(-1, nbytes)
+    try:
+        ptr_src = ctypes.addressof(ctypes.c_char.from_buffer(mm_src))
+        ptr_dst = ctypes.addressof(ctypes.c_char.from_buffer(mm_dst))
+        ctypes.memset(ptr_src, 0x11, nbytes)
+        ctypes.memset(ptr_dst, 0x22, nbytes)
+        for _ in range(warmup):
+            _run_libc_copy(memcpy_fn, ptr_dst, ptr_src, nbytes, threads)
+        libc_times = [
+            _run_libc_copy(memcpy_fn, ptr_dst, ptr_src, nbytes, threads)
+            for _ in range(iterations)
+        ]
+    finally:
+        mm_src.close()
+        mm_dst.close()
+
+    # Pure-Python STREAM kernels over array('d')
+    a = array.array("d", [1.0]) * n_elems
+    b = array.array("d", [2.0]) * n_elems
+    c = array.array("d", [0.0]) * n_elems
+
+    def run_copy() -> None:
+        c[:] = a
+
+    def run_scale() -> None:
+        for i in range(n_elems):
+            b[i] = scalar * c[i]
+
+    def run_add() -> None:
+        for i in range(n_elems):
+            c[i] = a[i] + b[i]
+
+    def run_triad() -> None:
+        for i in range(n_elems):
+            a[i] = b[i] + scalar * c[i]
+
+    stream_results = {
+        "copy_libc": _summarize_times(libc_times, 2 * nbytes),
+    }
+    for name, fn, bytes_iter in (
+        ("copy", run_copy, 2 * nbytes),
+        ("scale", run_scale, 2 * nbytes),
+        ("add", run_add, 3 * nbytes),
+        ("triad", run_triad, 3 * nbytes),
+    ):
+        for _ in range(warmup):
+            fn()
+        samples: list[float] = []
+        for _ in range(iterations):
+            t0 = time.perf_counter()
+            fn()
+            t1 = time.perf_counter()
+            samples.append(t1 - t0)
+        stream_results[name] = _summarize_times(samples, bytes_iter)
+
+    stride_elems = max(1, chase_stride // 4)
+    chase_bytes = max(stride_elems * 4 * 64, int(chase_mb * 1024 * 1024))
+    num_nodes = chase_bytes // (stride_elems * 4)
+    table = _build_sattolo_indices(num_nodes, stride_elems, seed)
+
+    idx = 0
+    for _ in range(min(chase_steps, 5000)):
+        idx = table[idx]
+    t0 = time.perf_counter()
+    for _ in range(chase_steps):
+        idx = table[idx]
+    t1 = time.perf_counter()
+    elapsed = t1 - t0
+    ns_per_step = (elapsed * 1e9) / chase_steps if chase_steps > 0 else 0.0
+
+    return {
+        "engine": "python-stdlib",
+        "compiler": None,
+        "stream": stream_results,
+        "pointer_chase": {
+            "working_set_mb": round((num_nodes * stride_elems * 4) / (1024 * 1024), 3),
+            "stride_bytes": stride_elems * 4,
+            "nodes": num_nodes,
+            "steps": chase_steps,
+            "elapsed_s": round(elapsed, 6),
+            "latency_ns": round(ns_per_step, 3),
+            "sink": int(idx),
+        },
+    }
+
+
+def run_benchmark(args: argparse.Namespace) -> dict:
+    compiler = _find_compiler()
+    if args.engine == "c":
+        if not compiler:
+            raise RuntimeError("--engine c requested, but no C compiler (cc/gcc/clang) found")
+        engine = "c"
+    elif args.engine == "python":
+        engine = "python"
+    else:
+        engine = "c" if compiler else "python"
+
+    array_mb = args.size_mb if args.size_mb is not None else (64.0 if engine == "c" else 4.0)
+    chase_mb = args.chase_mb if args.chase_mb is not None else (64.0 if engine == "c" else 4.0)
+    chase_steps = args.chase_steps if args.chase_steps is not None else (1_000_000 if engine == "c" else 200_000)
+    threads = args.threads if args.threads is not None else min(os.cpu_count() or 1, 12)
+
+    telemetry = collect_telemetry()
+    warnings: list[str] = []
+    if engine == "python":
+        warnings.append(
+            "python-stdlib engine active: scale/add/triad and pointer_chase include CPython loop overhead; "
+            "copy_libc reflects native libc.memcpy bandwidth. Install cc/gcc for full hardware STREAM + ns latency."
+        )
+    if not telemetry["tuning_state"]["icc_bwmon_bound"]:
+        warnings.append(
+            "No bound qcom-bwmon device observed in /sys/bus/platform/drivers/qcom-bwmon "
+            "(expected if CONFIG_QCOM_ICC_BWMON=n or running outside target Mahua/Glymur hardware)."
+        )
+
+    if engine == "c":
+        assert compiler is not None
+        bench = _run_c_engine(
+            compiler=compiler,
+            array_mb=array_mb,
+            threads=threads,
+            iterations=args.iterations,
+            warmup=args.warmup,
+            scalar=args.scalar,
+            chase_mb=chase_mb,
+            chase_stride=args.chase_stride,
+            chase_steps=chase_steps,
+            seed=args.seed,
+        )
+    else:
+        bench = _run_python_engine(
+            array_mb=array_mb,
+            threads=threads,
+            iterations=args.iterations,
+            warmup=args.warmup,
+            scalar=args.scalar,
+            chase_mb=chase_mb,
+            chase_stride=args.chase_stride,
+            chase_steps=chase_steps,
+            seed=args.seed,
+        )
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "config": {
+            "engine": bench["engine"],
+            "compiler": bench["compiler"],
+            "threads": threads,
+            "array_mb": array_mb,
+            "total_stream_mb": round(array_mb * 3.0, 3),
+            "iterations": args.iterations,
+            "warmup": args.warmup,
+            "scalar": args.scalar,
+            "chase_mb": chase_mb,
+            "chase_stride_bytes": args.chase_stride,
+            "chase_steps": chase_steps,
+        },
+        **telemetry,
+        "stream": bench["stream"],
+        "pointer_chase": bench["pointer_chase"],
+        "warnings": warnings,
+    }
+
+
+def format_text_summary(report: dict) -> str:
+    cfg = report["config"]
+    lines = [
+        f"sgl-mem-bench ({cfg['engine']}, threads={cfg['threads']}, array={cfg['array_mb']} MiB x3)",
+        f"  arch={report['machine']['arch']} kernel={report['machine']['kernel_release']}",
+    ]
+    for name, res in report["stream"].items():
+        lines.append(
+            f"  stream.{name:<10} best={res['best_gbps']:8.3f} GB/s  median={res['median_gbps']:8.3f} GB/s"
+        )
+    pc = report["pointer_chase"]
+    lines.append(
+        f"  pointer_chase    {pc['latency_ns']:.3f} ns/hop "
+        f"(working_set={pc['working_set_mb']} MiB, stride={pc['stride_bytes']} B, steps={pc['steps']})"
+    )
+    for w in report.get("warnings", []):
+        lines.append(f"  WARN: {w}")
+    return "\n".join(lines)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        description="Zero-dependency STREAM-style memory bandwidth and pointer-chase latency benchmark."
+    )
+    ap.add_argument("--engine", choices=("auto", "c", "python"), default="auto",
+                    help="Execution engine (default: auto)")
+    ap.add_argument("--size-mb", type=float, default=None,
+                    help="Size per STREAM array in MiB (default: 64 for c, 4 for python)")
+    ap.add_argument("--threads", type=int, default=None,
+                    help="Worker threads for STREAM / libc copy (default: min(cpus, 12))")
+    ap.add_argument("--iterations", type=int, default=5,
+                    help="Timed iterations per STREAM kernel (default: 5)")
+    ap.add_argument("--warmup", type=int, default=1,
+                    help="Warmup iterations per kernel (default: 1)")
+    ap.add_argument("--scalar", type=float, default=3.0,
+                    help="STREAM scale/triad scalar multiplier (default: 3.0)")
+    ap.add_argument("--chase-mb", type=float, default=None,
+                    help="Pointer-chase working set size in MiB (default: 64 for c, 4 for python)")
+    ap.add_argument("--chase-stride", type=int, default=64,
+                    help="Pointer-chase stride in bytes (default: 64)")
+    ap.add_argument("--chase-steps", type=int, default=None,
+                    help="Pointer-chase dependent loads (default: 1000000 for c, 200000 for python)")
+    ap.add_argument("--seed", type=int, default=83,
+                    help="PRNG seed for Sattolo pointer-chase cycle (default: 83)")
+    ap.add_argument("--compact", action="store_true",
+                    help="Emit compact single-line JSON")
+    ap.add_argument("--text", action="store_true",
+                    help="Emit human-readable text summary instead of JSON")
+    ap.add_argument("--output", type=Path, default=None,
+                    help="Write JSON telemetry report to FILE (still prints stdout unless omitted)")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.iterations < 1 or args.warmup < 0:
+        print("ERROR: --iterations must be >= 1 and --warmup >= 0", file=sys.stderr)
+        return 2
+    if args.size_mb is not None and args.size_mb <= 0:
+        print("ERROR: --size-mb must be > 0", file=sys.stderr)
+        return 2
+    if args.chase_mb is not None and args.chase_mb <= 0:
+        print("ERROR: --chase-mb must be > 0", file=sys.stderr)
+        return 2
+    if args.chase_steps is not None and args.chase_steps < 1:
+        print("ERROR: --chase-steps must be >= 1", file=sys.stderr)
+        return 2
+    if args.chase_stride < 4 or args.chase_stride % 4 != 0:
+        print("ERROR: --chase-stride must be a positive multiple of 4", file=sys.stderr)
+        return 2
+    if args.threads is not None and args.threads < 1:
+        print("ERROR: --threads must be >= 1", file=sys.stderr)
+        return 2
+
+    try:
+        report = run_benchmark(args)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    json_text = json.dumps(report, indent=None if args.compact else 2)
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json_text + "\n", encoding="utf-8")
+
+    if args.text:
+        print(format_text_summary(report))
+    else:
+        print(json_text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,23 @@
+# Kas overlay for the Lenovo Yoga Slim 7x Gen 11 (83QR) RAM/BWMON performance profile.
+# Compose on top of any base 83QR profile, for example:
+#   kas build kas/yoga-83qr-system.yml:kas/yoga-83qr-ram-bwmon.yml
+#   kas build kas/yoga-83qr-desktop.yml:kas/yoga-83qr-ram-bwmon.yml
+#   kas build kas/yoga-83qr-wifi.yml:kas/yoga-83qr-ram-bwmon.yml
+#
+# Note: yoga-83qr.conf sets PREFERRED_PROVIDER_virtual/kernel = "linux-dummy" and
+# builds the Linux v7.4 Image and DTB/DTBO externally. Apply the paired kernel
+# fragment (meta-sgl-lenovo-glymur/recipes-kernel/linux/files/yoga-83qr-ram-bwmon.cfg)
+# and DT overlay (hardware/overlays/yoga-83qr-bwmon-perf.dtso) in the kernel build.
+header:
+  version: 14
+
+local_conf_header:
+  yoga_ram_bwmon: |
+    # Metadata and defaults for the external RAM/BWMON performance profile.
+    # Retain PREFERRED_PROVIDER_virtual/kernel = "linux-dummy" required by
+    # SGL rootfs image validation recipes.
+    SGL_RAM_BWMON_PROFILE = "1"
+    SGL_RAM_BWMON_KERNEL_CFG = "meta-sgl-lenovo-glymur/recipes-kernel/linux/files/yoga-83qr-ram-bwmon.cfg"
+    SGL_RAM_BWMON_DTBO ?= "hardware/overlays/yoga-83qr-bwmon-perf.dtso"
+    SGL_ZRAM_COMP_ALGO ?= "lz4"
+    SGL_ZRAM_SIZE_MIB ?= "8192"

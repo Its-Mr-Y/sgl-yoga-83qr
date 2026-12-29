@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * EXPERIMENTAL — HIGHER IDLE POWER
+ *
+ * Lenovo Yoga Slim 7x Gen 11 (83QR, X2E-80-100 Mahua) — BWMON High-Floor Overlay
+ *
+ * Raises the minimum active opp-peak-kBps floor in &cpu_bwmon_opp_table from
+ * 800000 kB/s (0.8 GB/s) to 6220800 kB/s (6.22 GB/s) while keeping the ceiling
+ * at Qualcomm's validated 21332000 kB/s (opp-11).
+ *
+ * Mechanism:
+ * - Disables the three sub-6 GB/s floor OPPs (opp-0: 800000, opp-1: 2188800,
+ *   opp-2: 5414400 kB/s) via status = "disabled".
+ * - Linux OPP core (for_each_available_child_of_node_scoped in drivers/opp/of.c)
+ *   skips disabled OPP nodes, so icc-bwmon.c probes with min_bw_kbps = 6220800
+ *   (opp-3) and max_bw_kbps = 21332000 (opp-11).
+ * - Prevents LPDDR5X/LLCC/NoC interconnect votes from dropping to sluggish
+ *   sub-6 GB/s idle floors between bursts, trading higher idle power draw for
+ *   lower burst-wakeup memory latency.
+ *
+ * Notes:
+ * - Requires CONFIG_QCOM_ICC_BWMON=y.
+ * - Does not overclock LPDDR5X past XBL/AOP's pre-trained JEDEC Fmax; all
+ *   active OPPs (opp-3..opp-11) remain strictly Qualcomm-validated corners.
+ * - Untested on physical Yoga 83QR hardware; verify power/latency trade-offs.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/interconnect/qcom,glymur-rpmh.h>
+#include <dt-bindings/interconnect/qcom,icc.h>
+
+&bwmon_cluster0 {
+	status = "okay";
+	interconnects = <&hsc_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+			 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ACTIVE_ONLY>;
+	operating-points-v2 = <&cpu_bwmon_opp_table>;
+};
+
+&bwmon_cluster1 {
+	status = "okay";
+	interconnects = <&hsc_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+			 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ACTIVE_ONLY>;
+	operating-points-v2 = <&cpu_bwmon_opp_table>;
+};
+
+&cpu_bwmon_opp_table {
+	status = "okay";
+
+	opp-0 {
+		status = "disabled";
+	};
+
+	opp-1 {
+		status = "disabled";
+	};
+
+	opp-2 {
+		status = "disabled";
+	};
+};
