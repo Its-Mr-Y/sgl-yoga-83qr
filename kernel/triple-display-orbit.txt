@@ -1,0 +1,39 @@
+# Built-in Linux v7.4 kernel symbols for Triple USB-C External Display
+# (3x DisplayPort Alt-Mode SST/MST + Dock + DisplayLink USB fallback)
+# for the Lenovo Yoga Slim 7x Gen 11 (83QR / X2E-80-100 Mahua) 0RB1T Workstation.
+# Bare symbol names (without CONFIG_ prefix), matching kernel/hardware.txt.
+
+# MSM Display Engine (MDSS / DPU / 3x DP + eDP) & DisplayPort Helpers
+DRM_MSM
+DRM_MSM_DP
+DRM_DISPLAY_HELPER
+DRM_DISPLAY_DP_HELPER
+DRM_DISPLAY_HDMI_HELPER
+DRM_AUX_BRIDGE
+DRM_AUX_HPD_BRIDGE
+CLK_GLYMUR_DISPCC
+PHY_QCOM_QMP_COMBO
+PHY_QCOM_EDP
+
+# Type-C / UCSI / PMIC GLINK / Role Switch / DP Alt-Mode
+TYPEC
+TYPEC_UCSI
+UCSI_PMIC_GLINK
+TYPEC_DP_ALTMODE
+USB_ROLE_SWITCH
+QCOM_PMIC_GLINK
+REMOTEPROC
+QCOM_Q6V5_PAS
+RPMSG_QCOM_GLINK_SMEM
+QCOM_PD_MAPPER
+
+# USB-C Dock Peripherals (Dell WD19 Ethernet, USB Audio, USB-to-Display fallback)
+NET_VENDOR_REALTEK
+USB_NET_DRIVERS
+USB_RTL8152
+SOUND
+SND
+SND_USB
+SND_USB_AUDIO
+SND_SOC_HDMI_CODEC
+DRM_UDL

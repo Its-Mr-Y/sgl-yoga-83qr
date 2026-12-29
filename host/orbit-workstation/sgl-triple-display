@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""
+Space Grade Linux — Triple USB-C External Display Orchestrator & DPU Budget Calculator
+Target: Lenovo Yoga Slim 7x Gen 11 (83QR, 3x USB-C DP Alt-Mode + Internal OLED eDP)
+
+Profiles:
+  - auto           : Pick best safe layout from connected DRM/xrandr outputs + lid state
+  - dock-2cable-mst: Dell WD19 dock (2x monitors via DP MST on Port 0) + 1x direct USB-C->DP/HDMI
+  - dock-3cable-sst: 1 monitor per dedicated USB-C DP pipe (mdss_dp0/1/2, zero MST required)
+  - clamshell-3x   : Disable internal OLED (eDP-1) to maximize DPU mixers for 3 high-res monitors
+                     (HARD GUARD: refuses to disable eDP-1 unless >=1 external display is connected!)
+  - mobile         : Restore internal OLED panel cleanly and disable disconnected external outputs
+
+Default mode is --dry-run (prints exact xrandr command plan without changing X11 state).
+Pass --apply to execute xrandr.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+# Qualcomm Glymur/Mahua DPU display budget model (conservative mainline drm/msm guidance)
+DPU_MAX_LAYER_MIXERS = 6
+DPU_DUAL_LM_WIDTH_THRESHOLD = 2560
+# Effective payload bandwidth (8b/10b DP 1.4 HBR3):
+#   4-lane HBR3 (direct USB-C -> DP cable): 4 * 8.1 * 0.8 = 25.92 Gbps
+#   2-lane HBR3 (dock carrying simultaneous USB3 SuperSpeed data): 2 * 8.1 * 0.8 = 12.96 Gbps
+DP_HBR3_4LANE_GBPS = 25.92
+DP_HBR3_2LANE_GBPS = 12.96
+
+
+@dataclass
+class OutputSpec:
+    name: str
+    connected: bool
+    is_internal: bool
+    width: int = 0
+    height: int = 0
+    refresh_hz: float = 60.0
+    primary: bool = False
+
+
+def estimate_mode_gbps(width: int, height: int, refresh_hz: float = 60.0, bpp: int = 24) -> float:
+    """CVT-RBv2-approximated uncompressed DisplayPort payload bandwidth in Gbps."""
+    # ~1.06x blanking overhead for CVT-RB modern monitors
+    pixel_rate_hz = width * height * refresh_hz * 1.06
+    return round((pixel_rate_hz * bpp) / 1e9, 2)
+
+
+def estimate_layer_mixers(width: int) -> int:
+    return 2 if width > DPU_DUAL_LM_WIDTH_THRESHOLD else 1
+
+
+def compute_display_budget(
+    monitors: list[dict[str, Any]],
+    include_internal_oled: bool = True,
+    dock_uses_usb3: bool = True,
+) -> dict[str, Any]:
+    """
+    Evaluate DPU Layer Mixer consumption and per-port HBR3 link bandwidth for a
+    proposed multi-monitor setup (2-cable MST dock + 1 direct OR 3-cable SST).
+    """
+    entries = list(monitors)
+    if include_internal_oled:
+        entries.insert(0, {"label": "internal-oled", "port": "edp", "width": 2944, "height": 1840, "hz": 90.0})
+
+    total_lm = 0
+    per_port_gbps: dict[str, float] = {}
+    details = []
+    for m in entries:
+        w, h, hz = int(m["width"]), int(m["height"]), float(m.get("hz", 60.0))
+        lm = estimate_layer_mixers(w)
+        gbps = estimate_mode_gbps(w, h, hz)
+        port = str(m.get("port", "dp0"))
+        total_lm += lm
+        per_port_gbps[port] = round(per_port_gbps.get(port, 0.0) + gbps, 2)
+        details.append({"label": m.get("label", port), "port": port, "mode": f"{w}x{h}@{hz:g}", "lm": lm, "gbps": gbps})
+
+    warnings: list[str] = []
+    if total_lm > DPU_MAX_LAYER_MIXERS:
+        warnings.append(
+            f"Estimated Layer Mixers ({total_lm}) exceeds conservative DPU budget ({DPU_MAX_LAYER_MIXERS}); "
+            "close lid (clamshell-3x) or use 1080p/1440p on side monitors."
+        )
+
+    port_checks = {}
+    for port, req_gbps in per_port_gbps.items():
+        if port == "edp":
+            cap = DP_HBR3_4LANE_GBPS
+        elif port == "dock" and dock_uses_usb3:
+            cap = DP_HBR3_2LANE_GBPS
+        else:
+            cap = DP_HBR3_4LANE_GBPS
+        fits_uncompressed = req_gbps <= cap
+        fits_dsc = req_gbps <= (cap * 2.5)
+        port_checks[port] = {
+            "required_gbps": req_gbps,
+            "link_cap_gbps": cap,
+            "fits_uncompressed": fits_uncompressed,
+            "fits_with_dsc": fits_dsc,
+        }
+        if not fits_uncompressed:
+            if fits_dsc:
+                warnings.append(
+                    f"Port '{port}' needs {req_gbps} Gbps > {cap} Gbps uncompressed; requires DSC or 4-lane DP/lower Hz."
+                )
+            else:
+                warnings.append(
+                    f"Port '{port}' needs {req_gbps} Gbps, exceeding even DSC headroom on {cap} Gbps link; split across 2 USB-C ports."
+                )
+
+    return {
+        "ok": len(warnings) == 0,
+        "total_layer_mixers": total_lm,
+        "max_layer_mixers": DPU_MAX_LAYER_MIXERS,
+        "port_checks": port_checks,
+        "details": details,
+        "warnings": warnings,
+    }
+
+
+def parse_xrandr_query(text: str) -> list[OutputSpec]:
+    """Parse `xrandr --query` stdout into structured OutputSpec records."""
+    outputs: list[OutputSpec] = []
+    cur: OutputSpec | None = None
+    for ln in text.splitlines():
+        m = re.match(r"^([A-Za-z0-9_-]+)\s+(connected|disconnected)\b(.*)$", ln)
+        if m:
+            if cur is not None:
+                outputs.append(cur)
+            name, state, rest = m.group(1), m.group(2), m.group(3)
+            is_int = bool(re.match(r"^(eDP|LVDS|DSI)", name, re.I))
+            cur = OutputSpec(
+                name=name,
+                connected=(state == "connected"),
+                is_internal=is_int,
+                primary=("primary" in rest),
+            )
+            continue
+        if cur is not None and cur.connected and cur.width == 0:
+            mm = re.match(r"^\s+(\d+)x(\d+)\s+([0-9.]+)", ln)
+            if mm:
+                cur.width = int(mm.group(1))
+                cur.height = int(mm.group(2))
+                cur.refresh_hz = float(mm.group(3))
+    if cur is not None:
+        outputs.append(cur)
+    return outputs
+
+
+def detect_lid_closed(proc_acpi: Path = Path("/proc/acpi/button/lid")) -> bool:
+    if proc_acpi.is_dir():
+        for st in proc_acpi.rglob("state"):
+            try:
+                if "closed" in st.read_text(encoding="utf-8", errors="ignore").lower():
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def build_xrandr_plan(outputs: list[OutputSpec], profile: str, lid_closed: bool = False) -> dict[str, Any]:
+    """
+    Build a deterministic, black-screen-safe xrandr command plan for any profile.
+    Ordering for 3 external monitors: Left (Research) -> Center (0RB1T Primary) -> Right (Telemetry).
+    """
+    internals = [o for o in outputs if o.is_internal and o.connected]
+    externals = [o for o in outputs if (not o.is_internal) and o.connected]
+    disconnected = [o for o in outputs if not o.connected]
+
+    warnings: list[str] = []
+    eff_profile = profile
+    if profile == "auto":
+        if len(externals) == 0:
+            eff_profile = "mobile"
+        elif lid_closed or len(externals) >= 3:
+            eff_profile = "clamshell-3x"
+        else:
+            eff_profile = "dock-2cable-mst"
+
+    args: list[str] = ["xrandr"]
+    for d in disconnected:
+        args += ["--output", d.name, "--off"]
+
+    if eff_profile == "mobile" or len(externals) == 0:
+        if eff_profile != "mobile" and len(externals) == 0:
+            warnings.append(f"Requested '{eff_profile}' but 0 external monitors connected; falling back safely to internal OLED.")
+            eff_profile = "mobile"
+        for i, o in enumerate(internals):
+            args += ["--output", o.name, "--auto"]
+            if i == 0:
+                args.append("--primary")
+        for e in externals:
+            args += ["--output", e.name, "--off"]
+        return {
+            "ok": True,
+            "profile": eff_profile,
+            "external_count": len(externals),
+            "internal_enabled": len(internals) > 0,
+            "roles": {"center": internals[0].name if internals else None},
+            "command": args,
+            "warnings": warnings,
+        }
+
+    # Diagnostic check for 2-cable MST expectations
+    if eff_profile == "dock-2cable-mst" and len(externals) == 2:
+        warnings.append(
+            "Only 2 external displays detected in dock-2cable-mst mode. If a 3rd monitor is plugged into "
+            "the Dell WD19 dock, drm/msm DP MST may only be exposing 1 stream; switch to dock-3cable-sst "
+            "(1 cable per USB-C port) or add a DisplayLink USB adapter."
+        )
+
+    keep_internal = (eff_profile != "clamshell-3x") and (not lid_closed)
+    # Hard safety guard: never turn off internal OLED if zero externals exist (already handled above)
+    if not keep_internal:
+        for o in internals:
+            args += ["--output", o.name, "--off"]
+
+    # Map roles: Left = ext[0], Center (Primary / 0RB1T) = ext[1] (or ext[0] if <3), Right = ext[2]
+    roles: dict[str, str | None] = {"left": None, "center": None, "right": None, "internal": None}
+    if len(externals) >= 3:
+        left, center, right = externals[0], externals[1], externals[2]
+        roles.update({"left": left.name, "center": center.name, "right": right.name})
+        args += ["--output", left.name, "--auto", "--pos", "0x0"]
+        cx = left.width or 1920
+        args += ["--output", center.name, "--auto", "--primary", "--pos", f"{cx}x0"]
+        rx = cx + (center.width or 2560)
+        args += ["--output", right.name, "--auto", "--pos", f"{rx}x0"]
+        if keep_internal and internals:
+            roles["internal"] = internals[0].name
+            cy = center.height or 1440
+            args += ["--output", internals[0].name, "--auto", "--pos", f"{cx}x{cy}"]
+    elif len(externals) == 2:
+        left, center = externals[0], externals[1]
+        roles.update({"left": left.name, "center": center.name})
+        args += ["--output", left.name, "--auto", "--pos", "0x0"]
+        cx = left.width or 1920
+        args += ["--output", center.name, "--auto", "--primary", "--pos", f"{cx}x0"]
+        if keep_internal and internals:
+            roles["internal"] = internals[0].name
+            rx = cx + (center.width or 2560)
+            args += ["--output", internals[0].name, "--auto", "--pos", f"{rx}x0"]
+    else:
+        center = externals[0]
+        roles["center"] = center.name
+        args += ["--output", center.name, "--auto", "--primary", "--pos", "0x0"]
+        if keep_internal and internals:
+            roles["internal"] = internals[0].name
+            cx = center.width or 1920
+            args += ["--output", internals[0].name, "--auto", "--pos", f"{cx}x0"]
+
+    return {
+        "ok": True,
+        "profile": eff_profile,
+        "external_count": len(externals),
+        "internal_enabled": keep_internal and len(internals) > 0,
+        "roles": roles,
+        "command": args,
+        "warnings": warnings,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--profile", choices=("auto", "dock-2cable-mst", "dock-3cable-sst", "clamshell-3x", "mobile"), default="auto")
+    ap.add_argument("--apply", action="store_true", help="Actually execute xrandr (default is dry-run)")
+    ap.add_argument("--budget", action="store_true", help="Print DPU mixer & HBR3 link bandwidth budget for example 3-monitor setups")
+    ap.add_argument("--mock-xrandr", type=Path, help="Read saved xrandr --query output from a file for offline testing")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    if args.budget:
+        scenarios = {
+            "2cable_mst_3x1440p_clamshell": compute_display_budget([
+                {"label": "left-dock-1440p", "port": "dock", "width": 2560, "height": 1440, "hz": 60},
+                {"label": "center-dock-1440p", "port": "dock", "width": 2560, "height": 1440, "hz": 60},
+                {"label": "right-direct-1440p", "port": "dp1", "width": 2560, "height": 1440, "hz": 60},
+            ], include_internal_oled=False, dock_uses_usb3=True),
+            "3cable_sst_3x1440p_with_oled": compute_display_budget([
+                {"label": "left-dp0-1440p", "port": "dp0", "width": 2560, "height": 1440, "hz": 60},
+                {"label": "center-dp1-1440p", "port": "dp1", "width": 2560, "height": 1440, "hz": 60},
+                {"label": "right-dp2-1440p", "port": "dp2", "width": 2560, "height": 1440, "hz": 60},
+            ], include_internal_oled=True, dock_uses_usb3=False),
+            "3cable_sst_3x4k60_clamshell": compute_display_budget([
+                {"label": "left-dp0-4k60", "port": "dp0", "width": 3840, "height": 2160, "hz": 60},
+                {"label": "center-dp1-4k60", "port": "dp1", "width": 3840, "height": 2160, "hz": 60},
+                {"label": "right-dp2-4k60", "port": "dp2", "width": 3840, "height": 2160, "hz": 60},
+            ], include_internal_oled=False, dock_uses_usb3=False),
+        }
+        print(json.dumps(scenarios, indent=2))
+        return 0
+
+    if args.mock_xrandr:
+        raw = args.mock_xrandr.read_text(encoding="utf-8")
+    else:
+        if not shutil.which("xrandr"):
+            print("ERROR: xrandr not found on PATH (pass --mock-xrandr or --budget offline)", file=sys.stderr)
+            return 2
+        raw = subprocess.check_output(["xrandr", "--query"], text=True)
+
+    outputs = parse_xrandr_query(raw)
+    plan = build_xrandr_plan(outputs, args.profile, lid_closed=detect_lid_closed())
+    if args.apply and not args.mock_xrandr:
+        subprocess.run(plan["command"], check=True)
+        plan["applied"] = True
+    else:
+        plan["applied"] = False
+
+    if args.json:
+        print(json.dumps(plan, indent=2))
+    else:
+        print(f"Profile: {plan['profile']} | Externals: {plan['external_count']} | Internal OLED: {plan['internal_enabled']} | Applied: {plan['applied']}")
+        print(f"Roles:   {plan['roles']}")
+        print(f"Command: {' '.join(plan['command'])}")
+        for w in plan["warnings"]:
+            print(f"WARN:    {w}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
