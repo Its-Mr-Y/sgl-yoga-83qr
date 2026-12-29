@@ -1,0 +1,389 @@
+#!/bin/sh
+# Diagnostics for WCN7850 Wi-Fi 7 (ath12k on PCIe4) and Bluetooth (uart14 / hci0)
+# on Lenovo Yoga Slim 7x Gen 11 (83QR).
+# Privacy: never prints Wi-Fi SSIDs, PSKs, connection names, or private MACs by default.
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+CHECK_MODE=0
+SHOW_LOGS=0
+
+usage() {
+    cat <<'EOF'
+Usage: sgl-wireless-diag [--check] [--logs] [--help]
+
+Inspect WCN7850 Wi-Fi 7 (ath12k / PCIe4), regulatory domain, RFKill,
+uart14/hci0 Bluetooth, BlueZ service health, and firmware presence.
+
+Options:
+  --check   Exit non-zero if any required hardware, firmware, or service check fails
+  --logs    Include recent kernel dmesg lines for ath12k/mhi/pcie/qca/bluetooth
+  --help    Show this help message
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --check) CHECK_MODE=1 ;;
+        --logs)  SHOW_LOGS=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+PASS_COUNT=0
+WARN_COUNT=0
+FAIL_COUNT=0
+
+mark_pass() { PASS_COUNT=$((PASS_COUNT + 1)); printf '[PASS] %s\n' "$1"; }
+mark_warn() { WARN_COUNT=$((WARN_COUNT + 1)); printf '[WARN] %s\n' "$1"; }
+mark_fail() { FAIL_COUNT=$((FAIL_COUNT + 1)); printf '[FAIL] %s\n' "$1"; }
+
+read_trimmed() {
+    [ -r "$1" ] || return 1
+    tr -d '\000\r\n' < "$1" 2>/dev/null
+}
+
+read_be32() {
+    [ -r "$1" ] || return 1
+    if command -v od >/dev/null 2>&1; then
+        hex=$(od -An -t x1 "$1" 2>/dev/null | tr -d ' \r\n')
+        case "$hex" in
+            [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])
+                printf '%d\n' "0x$hex" 2>/dev/null
+                return $?
+                ;;
+        esac
+    fi
+    return 1
+}
+
+find_fw_root() {
+    for d in /usr/lib/firmware /lib/firmware; do
+        if [ -d "$d" ]; then
+            echo "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+printf '=== SGL Yoga 83QR WCN7850 Wireless Diagnostics ===\n'
+printf 'Kernel: %s (%s)\n' "$(uname -r)" "$(uname -m)"
+model=$(read_trimmed /sys/firmware/devicetree/base/model || read_trimmed /proc/device-tree/model || echo unknown)
+printf 'DT model: %s\n' "$model"
+
+if [ -r /proc/config.gz ] && command -v zcat >/dev/null 2>&1; then
+    cfg=$(zcat /proc/config.gz 2>/dev/null)
+    missing_cfg=""
+    for sym in CONFIG_ATH12K CONFIG_MHI_BUS CONFIG_QRTR_MHI \
+               CONFIG_POWER_SEQUENCING_QCOM_WCN CONFIG_BT \
+               CONFIG_BT_HCIUART_QCA CONFIG_BT_HCIUART_SERDEV \
+               CONFIG_RFKILL CONFIG_CFG80211_REQUIRE_SIGNED_REGDB; do
+        if ! printf '%s\n' "$cfg" | grep -qx "${sym}=y"; then
+            missing_cfg="${missing_cfg} ${sym}"
+        fi
+    done
+    if [ -z "$missing_cfg" ]; then
+        mark_pass "Kernel built-ins present (ath12k, mhi, qrtr, pwrseq_wcn, hci_qca, rfkill, regdb)"
+    else
+        mark_warn "Missing expected built-in kernel symbols:${missing_cfg}"
+    fi
+fi
+
+printf '\n--- RFKill ---\n'
+rf_blocked=0
+if command -v rfkill >/dev/null 2>&1; then
+    rfkill list || true
+fi
+rf_seen=0
+for rf in /sys/class/rfkill/rfkill*; do
+    [ -d "$rf" ] || continue
+    rf_seen=1
+    rtype=$(read_trimmed "$rf/type" || echo unknown)
+    rname=$(read_trimmed "$rf/name" || echo unknown)
+    rsoft=$(read_trimmed "$rf/soft" || echo ?)
+    rhard=$(read_trimmed "$rf/hard" || echo ?)
+    printf '  %s: type=%s name=%s soft=%s hard=%s\n' "${rf##*/}" "$rtype" "$rname" "$rsoft" "$rhard"
+    if [ "$rsoft" = "1" ] || [ "$rhard" = "1" ]; then
+        rf_blocked=1
+    fi
+done
+if [ "$rf_seen" -eq 0 ]; then
+    mark_warn "No /sys/class/rfkill entries found"
+elif [ "$rf_blocked" -ne 0 ]; then
+    mark_warn "One or more rfkill switches are blocked"
+else
+    mark_pass "RFKill switches unblocked"
+fi
+
+printf '\n--- PCIe4 & WCN7850 Wi-Fi 7 (ath12k) ---\n'
+pci_dev=""
+for dev in /sys/bus/pci/devices/*; do
+    [ -r "$dev/vendor" ] && [ -r "$dev/device" ] || continue
+    if grep -qx '0x17cb' "$dev/vendor" && grep -qx '0x1107' "$dev/device"; then
+        pci_dev=$dev
+        break
+    fi
+done
+
+if [ -z "$pci_dev" ]; then
+    mark_fail "WCN7850 PCI device (17cb:1107) not enumerated on PCIe4"
+else
+    slot=${pci_dev##*/}
+    subv=$(read_trimmed "$pci_dev/subsystem_vendor" || echo ?)
+    subd=$(read_trimmed "$pci_dev/subsystem_device" || echo ?)
+    drv="unbound"
+    if [ -L "$pci_dev/driver" ]; then
+        drv=$(basename "$(readlink -f "$pci_dev/driver")")
+    fi
+    cur_spd=$(read_trimmed "$pci_dev/current_link_speed" || echo ?)
+    cur_w=$(read_trimmed "$pci_dev/current_link_width" || echo ?)
+    max_spd=$(read_trimmed "$pci_dev/max_link_speed" || echo ?)
+    max_w=$(read_trimmed "$pci_dev/max_link_width" || echo ?)
+    pm_stat=$(read_trimmed "$pci_dev/power/runtime_status" || echo ?)
+    pm_ctrl=$(read_trimmed "$pci_dev/power/control" || echo ?)
+    printf '  PCI slot: %s (17cb:1107, subsystem %s:%s)\n' "$slot" "$subv" "$subd"
+    printf '  Driver: %s | runtime_pm=%s (%s)\n' "$drv" "$pm_stat" "$pm_ctrl"
+    printf '  Link: current=%s x%s | max=%s x%s\n' "$cur_spd" "$cur_w" "$max_spd" "$max_w"
+
+    aspm_policy=$(read_trimmed /sys/module/pcie_aspm/parameters/policy || echo unavailable)
+    printf '  PCIe ASPM policy: %s\n' "$aspm_policy"
+    for attr in l0s_aspm l1_aspm l1_1_aspm l1_2_aspm clkpm; do
+        if [ -r "$pci_dev/link/$attr" ]; then
+            printf '  EP link/%s: %s\n' "$attr" "$(read_trimmed "$pci_dev/link/$attr" || echo ?)"
+        fi
+    done
+
+    parent_dev=$(dirname "$(readlink -f "$pci_dev")")
+    if [ -r "$parent_dev/current_link_speed" ]; then
+        rp_spd=$(read_trimmed "$parent_dev/current_link_speed" || echo ?)
+        rp_w=$(read_trimmed "$parent_dev/current_link_width" || echo ?)
+        printf '  Root port (%s): current=%s x%s\n' "${parent_dev##*/}" "$rp_spd" "$rp_w"
+    fi
+
+    if [ "$drv" = "ath12k_pci" ] || [ "$drv" = "ath12k" ]; then
+        mark_pass "WCN7850 PCI device bound to $drv"
+    else
+        mark_fail "WCN7850 PCI device driver is '$drv' (expected ath12k_pci)"
+    fi
+fi
+
+if [ -d /sys/bus/mhi/devices ]; then
+    for mdev in /sys/bus/mhi/devices/*; do
+        [ -d "$mdev" ] || continue
+        mdrv="unbound"
+        [ -L "$mdev/driver" ] && mdrv=$(basename "$(readlink -f "$mdev/driver")")
+        printf '  MHI %s: driver=%s\n' "${mdev##*/}" "$mdrv"
+    done
+fi
+
+phy_count=0
+for phy in /sys/class/ieee80211/*; do
+    [ -d "$phy" ] || continue
+    phy_count=$((phy_count + 1))
+    printf '  Wireless PHY: %s\n' "${phy##*/}"
+done
+if [ "$phy_count" -gt 0 ]; then
+    mark_pass "Wireless PHY registered ($phy_count)"
+else
+    mark_fail "No ieee80211 wireless PHY found"
+fi
+
+wifi_iface=""
+for net in /sys/class/net/*; do
+    [ -d "$net/wireless" ] || continue
+    iface=${net##*/}
+    wifi_iface=$iface
+    oper=$(read_trimmed "$net/operstate" || echo ?)
+    printf '  Interface: %s (operstate=%s)\n' "$iface" "$oper"
+    if command -v iw >/dev/null 2>&1; then
+        ps=$(iw dev "$iface" get power_save 2>/dev/null || echo "unknown")
+        printf '  %s %s\n' "$iface" "$ps"
+    fi
+done
+
+printf '\n--- Regulatory Domain & NetworkManager ---\n'
+if command -v iw >/dev/null 2>&1; then
+    reg_line=$(iw reg get 2>/dev/null | grep -E '^(global|country )' | tr '\n' ' ' | sed 's/  */ /g')
+    if [ -n "$reg_line" ]; then
+        printf '  iw reg get: %s\n' "$reg_line"
+    else
+        printf '  iw reg get: unavailable\n'
+    fi
+else
+    mark_warn "iw command not installed"
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet NetworkManager.service; then
+        mark_pass "NetworkManager.service active"
+        if command -v nmcli >/dev/null 2>&1; then
+            nmcli -f WIFI-HW,WIFI radio 2>/dev/null || true
+            nmcli -t -f DEVICE,TYPE,STATE device status 2>/dev/null | grep -E ':(wifi|wlan):' || true
+        fi
+    else
+        mark_warn "NetworkManager.service is not active"
+    fi
+fi
+
+if [ -r /etc/NetworkManager/conf.d/90-sgl-wifi-ps.conf ]; then
+    ps_cfg=$(grep -E '^[[:space:]]*wifi\.powersave[[:space:]]*=' /etc/NetworkManager/conf.d/90-sgl-wifi-ps.conf | tail -n 1)
+    printf '  NM power-save profile (/etc/NetworkManager/conf.d/90-sgl-wifi-ps.conf): %s\n' "${ps_cfg:-present}"
+else
+    printf '  NM power-save profile: not installed at /etc/NetworkManager/conf.d/90-sgl-wifi-ps.conf\n'
+fi
+
+printf '\n--- UART14 & Bluetooth (hci0 / BlueZ) ---\n'
+serial1=$(read_trimmed /sys/firmware/devicetree/base/aliases/serial1 || read_trimmed /proc/device-tree/aliases/serial1 || echo "")
+[ -n "$serial1" ] && printf '  DT alias serial1 (uart14): %s\n' "$serial1"
+
+bt_dt=""
+for dt_bt in /sys/firmware/devicetree/base/soc@0/*/serial@a98000/bluetooth \
+             /proc/device-tree/soc@0/*/serial@a98000/bluetooth; do
+    if [ -d "$dt_bt" ]; then
+        bt_dt=$dt_bt
+        break
+    fi
+done
+if [ -n "$bt_dt" ]; then
+    bt_compat=$(read_trimmed "$bt_dt/compatible" || echo ?)
+    bt_speed=$(read_be32 "$bt_dt/max-speed" || echo ?)
+    printf '  DT uart14 bluetooth: compatible=%s max-speed=%s\n' "$bt_compat" "$bt_speed"
+fi
+
+serdev_found=0
+for sdev in /sys/bus/serial/devices/*; do
+    [ -d "$sdev" ] || continue
+    scompat=$(read_trimmed "$sdev/of_node/compatible" || echo "")
+    sdrv="unbound"
+    [ -L "$sdev/driver" ] && sdrv=$(basename "$(readlink -f "$sdev/driver")")
+    if printf '%s' "$scompat" | grep -q 'wcn7850' || [ "$sdrv" = "hci_uart_qca" ]; then
+        serdev_found=1
+        printf '  Serdev %s: compatible=%s driver=%s\n' "${sdev##*/}" "${scompat:-?}" "$sdrv"
+    fi
+done
+[ "$serdev_found" -eq 0 ] && printf '  Serdev WCN7850 node: none bound under /sys/bus/serial/devices\n'
+
+hci_count=0
+for hci in /sys/class/bluetooth/hci*; do
+    [ -d "$hci" ] || continue
+    hci_count=$((hci_count + 1))
+    hname=${hci##*/}
+    htype=$(read_trimmed "$hci/type" || echo ?)
+    hbus=$(read_trimmed "$hci/bus" || echo ?)
+    printf '  HCI controller: %s (type=%s bus=%s)\n' "$hname" "$htype" "$hbus"
+done
+if [ "$hci_count" -gt 0 ]; then
+    mark_pass "Bluetooth HCI controller present ($hci_count)"
+else
+    mark_fail "No Bluetooth HCI controller (hci0) found"
+fi
+
+if command -v bluetoothd >/dev/null 2>&1 || [ -x /usr/libexec/bluetooth/bluetoothd ] || [ -x /usr/sbin/bluetoothd ]; then
+    printf '  BlueZ daemon binary: present\n'
+else
+    mark_warn "BlueZ daemon (bluetoothd) not found in native rootfs"
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet bluetooth.service 2>/dev/null; then
+        mark_pass "bluetooth.service active"
+    else
+        bt_en=$(systemctl is-enabled bluetooth.service 2>/dev/null | head -n 1)
+        [ -n "$bt_en" ] || bt_en=missing
+        mark_warn "bluetooth.service not active (unit state: $bt_en)"
+    fi
+fi
+
+if [ -r /etc/dbus-1/system.d/bluetooth.conf ] || [ -r /usr/share/dbus-1/system.d/bluetooth.conf ]; then
+    printf '  BlueZ D-Bus policy: present\n'
+else
+    mark_warn "BlueZ D-Bus system policy (bluetooth.conf) missing"
+fi
+
+if [ -d /var/lib/bluetooth ]; then
+    if [ -w /var/lib/bluetooth ]; then
+        printf '  /var/lib/bluetooth: present (writable)\n'
+    else
+        printf '  /var/lib/bluetooth: present (read-only for current user)\n'
+    fi
+else
+    printf '  /var/lib/bluetooth: absent\n'
+fi
+
+if command -v btmgmt >/dev/null 2>&1; then
+    btmgmt info 2>/dev/null | grep -E 'current settings:|supported settings:|name ' || true
+fi
+
+printf '\n--- Firmware & Regulatory Database ---\n'
+fw_root=$(find_fw_root || echo "")
+if [ -z "$fw_root" ]; then
+    mark_fail "Firmware directory (/usr/lib/firmware or /lib/firmware) not found"
+else
+    printf '  Firmware root: %s\n' "$fw_root"
+
+    wifi_missing=""
+    for f in amss.bin m3.bin board-2.bin Notice.txt LICENSE.QualcommAtheros_ath10k; do
+        p="$fw_root/ath12k/WCN7850/hw2.0/$f"
+        if [ -r "$p" ]; then
+            sz=$(wc -c < "$p" 2>/dev/null | tr -d ' ')
+            printf '  [OK] ath12k/WCN7850/hw2.0/%s (%s bytes)\n' "$f" "$sz"
+        else
+            printf '  [MISSING] ath12k/WCN7850/hw2.0/%s\n' "$f"
+            wifi_missing="$wifi_missing $f"
+        fi
+    done
+    if [ -z "$wifi_missing" ]; then
+        mark_pass "WCN7850 Wi-Fi firmware present"
+    else
+        mark_fail "Missing WCN7850 Wi-Fi firmware:${wifi_missing}"
+    fi
+
+    qca_missing=""
+    for f in hmtbtfw20.tlv hmtnv20.bin hmtnv20.b10f hmtnv20.b112 hmtnv20.b201 hmtnv20.b202 LICENSE.qcom NOTICE.qca; do
+        p="$fw_root/qca/$f"
+        if [ -r "$p" ]; then
+            sz=$(wc -c < "$p" 2>/dev/null | tr -d ' ')
+            printf '  [OK] qca/%s (%s bytes)\n' "$f" "$sz"
+        else
+            printf '  [MISSING] qca/%s\n' "$f"
+            qca_missing="$qca_missing $f"
+        fi
+    done
+    if [ -z "$qca_missing" ]; then
+        mark_pass "WCN7850 QCA Bluetooth firmware present on rootfs"
+    else
+        mark_warn "Missing rootfs QCA BT firmware (needed after switch_root reload):${qca_missing}"
+    fi
+
+    reg_missing=""
+    for f in regulatory.db regulatory.db.p7s; do
+        if [ -r "$fw_root/$f" ]; then
+            printf '  [OK] %s\n' "$f"
+        else
+            printf '  [MISSING] %s\n' "$f"
+            reg_missing="$reg_missing $f"
+        fi
+    done
+    if [ -z "$reg_missing" ]; then
+        mark_pass "Signed wireless regulatory database present"
+    else
+        mark_fail "Missing regulatory database files:${reg_missing}"
+    fi
+fi
+
+if [ "$SHOW_LOGS" -eq 1 ]; then
+    printf '\n--- Recent Wireless/BT Kernel Log Lines ---\n'
+    if command -v dmesg >/dev/null 2>&1; then
+        dmesg 2>/dev/null | grep -iE 'ath12k|wcn7850|17cb:1107|mhi|qrtr|pcie4|1bf0000|a98000|hci|qca|bluetooth|cfg80211|regdb' | tail -n 35 || true
+    else
+        printf '  dmesg unavailable\n'
+    fi
+fi
+
+printf '\nSummary: %d pass, %d warn, %d fail\n' "$PASS_COUNT" "$WARN_COUNT" "$FAIL_COUNT"
+if [ "$CHECK_MODE" -eq 1 ] && [ "$FAIL_COUNT" -gt 0 ]; then
+    exit 1
+fi
+exit 0

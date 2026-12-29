@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Lenovo Yoga Slim 7x Gen 11 (83QR / X2E-80-100 Mahua) WCN7850 tuning overlay.
+ *
+ * Refines WCN7850 Bluetooth (UART14) and Wi-Fi 7 (PCIe4) wakeup and L1SS
+ * power-management properties against the pinned Linux v7.4 glymur/mahua DTS.
+ *
+ * Hardware invariants preserved:
+ * - TLMM GPIO 65 EC reset reservation is untouched.
+ * - WCN7850 regulator supplies and enable GPIOs (116/117, 94) remain unchanged.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+
+&uart14 {
+	pinctrl-0 = <&qup_uart14_default>;
+	pinctrl-names = "default";
+	wakeup-source;
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,wcn7850-bt";
+		max-speed = <3200000>;
+	};
+};
+
+&pcie4 {
+	pinctrl-0 = <&pcie4_default>;
+	pinctrl-names = "default";
+	wakeup-source;
+	status = "okay";
+};
+
+&pcie4_phy {
+	status = "okay";
+};
+
+&pcie4_port0 {
+	reset-gpios = <&tlmm 146 GPIO_ACTIVE_LOW>;
+	wake-gpios = <&tlmm 148 GPIO_ACTIVE_LOW>;
+	wakeup-source;
+	t-power-on-us = <100>;
+};
