@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Lenovo Yoga Slim 7x Gen 11 (83QR / X2E-80-100 Mahua) Audio & ADSP overlay.
+ *
+ * Supplements hardware/glymur-lenovo-yoga-slim7x.dts (kept unmodified):
+ *  - Ensures ADSP reserved-memory regions carry `no-map` (upstream bcd702e52a).
+ *  - Wires `&lpass_vamacro` `vdd-micb-supply` (`&vreg_l1b_e0`) for the 4 VA DMICs
+ *    referenced by `/sound` `audio-routing`.
+ *  - Adds USB-C/DisplayPort audio DAI links (`mdss_dp0..dp2`) to `/sound`.
+ *  - Explicitly ensures `status = "okay"` on `&remoteproc_adsp`, `&swr0`, `&swr3`,
+ *    and `&lpass_vamacro`.
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+
+&adsp_rpc_remote_heap_mem {
+	no-map;
+};
+
+&adspslpi_mem {
+	no-map;
+};
+
+&q6_adsp_dtb_mem {
+	no-map;
+};
+
+&remoteproc_adsp {
+	status = "okay";
+};
+
+&lpass_vamacro {
+	vdd-micb-supply = <&vreg_l1b_e0>;
+	status = "okay";
+};
+
+&swr0 {
+	status = "okay";
+};
+
+&swr3 {
+	status = "okay";
+};
+
+&{/sound} {
+	displayport-0-dai-link {
+		link-name = "DisplayPort0 Playback";
+
+		cpu {
+			sound-dai = <&q6apmbedai DISPLAY_PORT_RX_0>;
+		};
+
+		codec {
+			sound-dai = <&mdss_dp0>;
+		};
+
+		platform {
+			sound-dai = <&q6apm>;
+		};
+	};
+
+	displayport-1-dai-link {
+		link-name = "DisplayPort1 Playback";
+
+		cpu {
+			sound-dai = <&q6apmbedai DISPLAY_PORT_RX_1>;
+		};
+
+		codec {
+			sound-dai = <&mdss_dp1>;
+		};
+
+		platform {
+			sound-dai = <&q6apm>;
+		};
+	};
+
+	displayport-2-dai-link {
+		link-name = "DisplayPort2 Playback";
+
+		cpu {
+			sound-dai = <&q6apmbedai DISPLAY_PORT_RX_2>;
+		};
+
+		codec {
+			sound-dai = <&mdss_dp2>;
+		};
+
+		platform {
+			sound-dai = <&q6apm>;
+		};
+	};
+};

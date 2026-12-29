@@ -1,0 +1,140 @@
+#!/bin/sh
+# sgl-volume up|down|mute|mic-mute: XFCE audio key handler with 100% speaker cap
+# and optional platform::micmute LED sync.
+
+set -eu
+
+STEP=5
+MIC_LED="/sys/class/leds/platform::micmute/brightness"
+MIC_LED_MAX="/sys/class/leds/platform::micmute/max_brightness"
+
+usage() {
+	echo "Usage: sgl-volume {up|down|mute|mic-mute}" >&2
+	exit 2
+}
+
+set_mic_led() {
+	state=$1
+	[ -w "$MIC_LED" ] || return 0
+	if [ "$state" -eq 1 ]; then
+		val=1
+		if [ -r "$MIC_LED_MAX" ]; then
+			read -r max < "$MIC_LED_MAX" || max=1
+			case "$max" in
+				''|*[!0-9]*) max=1 ;;
+			esac
+			[ "$max" -eq 0 ] && return 0
+			[ "$max" -ge 1 ] && val=1
+		fi
+		printf '%s\n' "$val" > "$MIC_LED" 2>/dev/null || true
+	else
+		printf '0\n' > "$MIC_LED" 2>/dev/null || true
+	fi
+}
+
+find_amixer_elem() {
+	for elem in "$@"; do
+		if amixer sget "$elem" >/dev/null 2>&1; then
+			printf '%s\n' "$elem"
+			return 0
+		fi
+	done
+	return 1
+}
+
+action=${1:-}
+[ "$#" -eq 1 ] || usage
+
+if command -v wpctl >/dev/null 2>&1; then
+	case "$action" in
+		up)
+			wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ "${STEP}%+"
+			;;
+		down)
+			wpctl set-volume @DEFAULT_AUDIO_SINK@ "${STEP}%-"
+			;;
+		mute)
+			wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
+			;;
+		mic-mute|micmute)
+			wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle
+			if wpctl get-volume @DEFAULT_AUDIO_SOURCE@ | grep -q '\[MUTED\]'; then
+				set_mic_led 1
+			else
+				set_mic_led 0
+			fi
+			;;
+		*)
+			usage
+			;;
+	esac
+	exit 0
+fi
+
+if command -v pactl >/dev/null 2>&1; then
+	case "$action" in
+		up)
+			sink_vol=$(pactl get-sink-volume @DEFAULT_SINK@)
+			cur=$(printf '%s\n' "$sink_vol" | awk -F'/' 'NR==1 {gsub(/[^0-9]/, "", $2); print $2; exit}')
+			case "$cur" in
+				''|*[!0-9]*) cur=0 ;;
+			esac
+			next=$((cur + STEP))
+			[ "$next" -gt 100 ] && next=100
+			pactl set-sink-volume @DEFAULT_SINK@ "${next}%"
+			;;
+		down)
+			pactl set-sink-volume @DEFAULT_SINK@ "-${STEP}%"
+			;;
+		mute)
+			pactl set-sink-mute @DEFAULT_SINK@ toggle
+			;;
+		mic-mute|micmute)
+			pactl set-source-mute @DEFAULT_SOURCE@ toggle
+			if pactl get-source-mute @DEFAULT_SOURCE@ | grep -qi 'yes'; then
+				set_mic_led 1
+			else
+				set_mic_led 0
+			fi
+			;;
+		*)
+			usage
+			;;
+	esac
+	exit 0
+fi
+
+if command -v amixer >/dev/null 2>&1; then
+	case "$action" in
+		up|down|mute)
+			elem=$(find_amixer_elem Master Speakers PCM) || {
+				echo "sgl-volume: no playback ALSA mixer control found" >&2
+				exit 1
+			}
+			case "$action" in
+				up) amixer -q sset "$elem" "${STEP}%+" ;;
+				down) amixer -q sset "$elem" "${STEP}%-" ;;
+				mute) amixer -q sset "$elem" toggle ;;
+			esac
+			;;
+		mic-mute|micmute)
+			elem=$(find_amixer_elem Capture Mic) || {
+				echo "sgl-volume: no capture ALSA mixer control found" >&2
+				exit 1
+			}
+			amixer -q sset "$elem" toggle
+			if amixer sget "$elem" | grep -q '\[off\]'; then
+				set_mic_led 1
+			else
+				set_mic_led 0
+			fi
+			;;
+		*)
+			usage
+			;;
+	esac
+	exit 0
+fi
+
+echo "sgl-volume: no wpctl, pactl, or amixer found" >&2
+exit 1
