@@ -1,0 +1,1640 @@
+#!/usr/bin/env python3
+"""Zero-dependency hardware telemetry and benchmark runner for Lenovo Yoga 83QR (Mahua).
+
+Supports four execution modes (--mode quick|battery|perf|mock) and three subcommands
+(collect, diff, verify). Enforces read-only safety invariants and strips serials,
+MAC addresses, UUIDs, hostnames, and user paths from all JSON reports.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import mmap
+import os
+from pathlib import Path
+import re
+import socket
+import struct
+import sys
+import tempfile
+import time
+import zlib
+
+SCHEMA_VERSION = "sgl-hw-bench/v1"
+EXPECTED_BOARD = ["lenovo,yoga-slim7x-gen11", "qcom,mahua"]
+EXPECTED_GPIO_RESERVED = (4, 4, 10, 2, 44, 4, 65, 1)
+EXPECTED_ONLINE_CPUS = list(range(12))
+MAX_CRITICAL_TEMP_MC = 115000
+
+FORBIDDEN_KEY_RE = re.compile(
+    r"(^|_)(serial|serial_number|mac|mac_address|uuid|partuuid|wwid|nguid|eui|"
+    r"machine_id|hostname|username|user_home)$",
+    re.IGNORECASE,
+)
+MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
+UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+HOME_PATH_RE = re.compile(r"(/home/|/Users/|C:\\Users\\)([^/\\\s]+)")
+
+PROFILE_TO_MODE = {
+    "baseline": "quick",
+    "battery": "battery",
+    "performance": "perf",
+}
+
+DEFAULT_WINDOW_BY_MODE = {
+    "quick": 2.0,
+    "battery": 10.0,
+    "perf": 3.0,
+    "mock": 0.2,
+}
+
+
+def read_text(path: Path) -> str | None:
+    """Return stripped UTF-8 text from path, or None if missing/unreadable."""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def read_int(path: Path) -> int | None:
+    """Return an integer read from path, or None if missing or non-numeric."""
+    raw = read_text(path)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def read_bytes(path: Path) -> bytes | None:
+    """Return raw bytes from path, or None if missing/unreadable."""
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def parse_cpulist(spec: str | None) -> list[int]:
+    """Parse Linux sysfs cpulist syntax (e.g. '0-5,8-11') into sorted CPU IDs."""
+    if not spec:
+        return []
+    cpus: list[int] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            cpus.extend(range(int(lo_s), int(hi_s) + 1))
+        else:
+            cpus.append(int(part))
+    return sorted(set(cpus))
+
+
+def parse_nul_strings(raw: bytes | None) -> list[str]:
+    """Split a NUL-terminated Device Tree stringlist property."""
+    if not raw:
+        return []
+    return [item.decode("utf-8", errors="replace") for item in raw.split(b"\x00") if item]
+
+
+def safe_is_dir(path: Path) -> bool:
+    """Return True if path is a readable directory, False on missing or PermissionError."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def safe_is_file(path: Path) -> bool:
+    """Return True if path is a readable file, False on missing or PermissionError."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def safe_exists(path: Path) -> bool:
+    """Return True if path exists and can be stat'd, False on PermissionError/OSError."""
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def safe_iterdir(path: Path) -> list[Path]:
+    """Return sorted directory entries, or [] if missing or unreadable."""
+    if not safe_is_dir(path):
+        return []
+    try:
+        return sorted(path.iterdir())
+    except OSError:
+        return []
+
+
+def safe_glob(path: Path, pattern: str) -> list[Path]:
+    """Return sorted glob matches, or [] if missing or unreadable."""
+    if not safe_is_dir(path):
+        return []
+    try:
+        return sorted(path.glob(pattern))
+    except OSError:
+        return []
+
+
+def resolve_dt_root(proc_root: Path, sys_root: Path) -> Path | None:
+    """Locate the Device Tree root under procfs or sysfs."""
+    for candidate in (proc_root / "device-tree", sys_root / "firmware/devicetree/base"):
+        if safe_is_dir(candidate):
+            return candidate
+    return None
+
+
+def scrub_string(value: str, local_hostname: str) -> str:
+    """Remove MAC addresses, UUIDs, home usernames, and local hostname from strings."""
+    cleaned = MAC_RE.sub("[REDACTED-MAC]", value)
+    cleaned = UUID_RE.sub("[REDACTED-UUID]", cleaned)
+    cleaned = HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    if local_hostname and len(local_hostname) > 3 and local_hostname != "localhost":
+        cleaned = re.sub(
+            rf"(?<![A-Za-z0-9_-]){re.escape(local_hostname)}(?![A-Za-z0-9_-])",
+            "[REDACTED-HOST]",
+            cleaned,
+        )
+    return cleaned
+
+
+def sanitize_report(obj: object, local_hostname: str | None = None) -> object:
+    """Recursively strip forbidden PII keys and scrub identifiers from a report."""
+    if local_hostname is None:
+        try:
+            local_hostname = socket.gethostname()
+        except OSError:
+            local_hostname = ""
+    if isinstance(obj, dict):
+        sanitized: dict[str, object] = {}
+        for key, val in obj.items():
+            key_str = str(key)
+            if FORBIDDEN_KEY_RE.search(key_str):
+                continue
+            sanitized[key_str] = sanitize_report(val, local_hostname)
+        return sanitized
+    if isinstance(obj, list):
+        return [sanitize_report(item, local_hostname) for item in obj]
+    if isinstance(obj, str):
+        return scrub_string(obj, local_hostname)
+    return obj
+
+
+def check_preflight(
+    sys_root: Path, proc_root: Path, allow_non_83qr: bool
+) -> dict[str, object]:
+    """Verify Yoga 83QR Mahua topology, TLMM GPIO 65 reservation, and thermal trips."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    dt_root = resolve_dt_root(proc_root, sys_root)
+
+    compatible: list[str] = []
+    model: str | None = None
+    product_name = read_text(sys_root / "class/dmi/id/product_name")
+    gpio_reserved: list[int] = []
+    dt_cpu_nodes: list[str] = []
+    cluster2_artifacts: list[str] = []
+
+    if dt_root is None:
+        errors.append("Device Tree root not found under /proc/device-tree or /sys/firmware/devicetree/base")
+    else:
+        compatible = parse_nul_strings(read_bytes(dt_root / "compatible"))
+        model_list = parse_nul_strings(read_bytes(dt_root / "model"))
+        model = model_list[0] if model_list else None
+        if compatible != EXPECTED_BOARD:
+            errors.append(
+                f"Unexpected DT compatible {compatible!r}; expected {EXPECTED_BOARD!r}"
+            )
+
+        gpio_raw = read_bytes(dt_root / "soc@0/pinctrl@f100000/gpio-reserved-ranges")
+        if gpio_raw is None or len(gpio_raw) % 4 != 0:
+            errors.append("Missing or unreadable TLMM gpio-reserved-ranges at soc@0/pinctrl@f100000")
+        else:
+            gpio_reserved = list(struct.unpack(f">{len(gpio_raw) // 4}I", gpio_raw))
+            if tuple(gpio_reserved) != EXPECTED_GPIO_RESERVED:
+                errors.append(
+                    f"TLMM gpio-reserved-ranges {tuple(gpio_reserved)} != {EXPECTED_GPIO_RESERVED} "
+                    "(GPIO 65 EC reset guard violated)"
+                )
+
+        cpus_dir = dt_root / "cpus"
+        if safe_is_dir(cpus_dir):
+            dt_cpu_nodes = sorted(
+                p.name for p in safe_iterdir(cpus_dir) if p.name.startswith("cpu@")
+            )
+            if len(dt_cpu_nodes) != 12:
+                errors.append(f"Expected 12 DT cpu@* nodes for Mahua, found {len(dt_cpu_nodes)}")
+            if safe_exists(cpus_dir / "cpu-map/cluster2"):
+                cluster2_artifacts.append("/cpus/cpu-map/cluster2")
+            for idx in range(6):
+                node_name = f"cpu@{0x20000 + (idx << 8):x}"
+                if safe_exists(cpus_dir / node_name):
+                    cluster2_artifacts.append(f"/cpus/{node_name}")
+        if safe_exists(dt_root / "soc@0/pmu@100e400"):
+            cluster2_artifacts.append("/soc@0/pmu@100e400")
+        if cluster2_artifacts:
+            errors.append(f"Unexpected cluster2 DT artifacts present: {cluster2_artifacts}")
+
+    online_cpus = parse_cpulist(read_text(sys_root / "devices/system/cpu/online"))
+    if online_cpus != EXPECTED_ONLINE_CPUS:
+        errors.append(f"Online CPUs {online_cpus} != expected 12-core Mahua {EXPECTED_ONLINE_CPUS}")
+    if any(cpu >= 12 for cpu in online_cpus):
+        errors.append("Detected CPU IDs >= 12 (cluster2/Glymur topology)")
+
+    if product_name and product_name != "83QR":
+        warnings.append(f"DMI product_name is {product_name!r}, expected '83QR'")
+
+    critical_violations: list[dict[str, object]] = []
+    thermal_root = sys_root / "class/thermal"
+    for zone in safe_glob(thermal_root, "thermal_zone*"):
+        ztype = read_text(zone / "type") or zone.name
+        for trip_type_path in safe_glob(zone, "trip_point_*_type"):
+                if read_text(trip_type_path) != "critical":
+                    continue
+                trip_temp_path = trip_type_path.with_name(
+                    trip_type_path.name[:-5] + "_temp"
+                )
+                trip_mc = read_int(trip_temp_path)
+                if trip_mc is not None and trip_mc > MAX_CRITICAL_TEMP_MC:
+                    critical_violations.append(
+                        {"zone": ztype, "trip_temp_mc": trip_mc}
+                    )
+    if critical_violations:
+        errors.append(
+            f"Critical thermal trip exceeds {MAX_CRITICAL_TEMP_MC} mC: {critical_violations}"
+        )
+
+    verified = not errors
+    if errors and not allow_non_83qr:
+        raise RuntimeError("Preflight safety check failed: " + "; ".join(errors))
+    if errors and allow_non_83qr:
+        warnings.extend(errors)
+
+    return {
+        "verified": verified,
+        "allow_non_83qr": allow_non_83qr,
+        "board_compatible": compatible,
+        "board_model": model,
+        "product_name": product_name,
+        "online_cpus": online_cpus,
+        "dt_cpu_count": len(dt_cpu_nodes),
+        "gpio_reserved_ranges": gpio_reserved,
+        "gpio65_ec_reset_reserved": tuple(gpio_reserved) == EXPECTED_GPIO_RESERVED,
+        "critical_trip_violations": critical_violations,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def read_power_supply_sample(supply_dir: Path) -> dict[str, object]:
+    """Read safe power_supply attributes (never serial_number)."""
+    status = read_text(supply_dir / "status")
+    capacity = read_int(supply_dir / "capacity")
+    power_uw = read_int(supply_dir / "power_now")
+    voltage_uv = read_int(supply_dir / "voltage_now")
+    current_ua = read_int(supply_dir / "current_now")
+    energy_uwh = read_int(supply_dir / "energy_now")
+    energy_full_uwh = read_int(supply_dir / "energy_full")
+    energy_design_uwh = read_int(supply_dir / "energy_full_design")
+    temp_tenth_c = read_int(supply_dir / "temp")
+    cycle_count = read_int(supply_dir / "cycle_count")
+    online = read_int(supply_dir / "online")
+
+    abs_power_w: float | None = None
+    if power_uw is not None and power_uw != 0:
+        abs_power_w = round(abs(power_uw) / 1_000_000.0, 4)
+    elif voltage_uv is not None and current_ua is not None:
+        abs_power_w = round(abs(voltage_uv * current_ua) / 1e12, 4)
+
+    return {
+        "name": supply_dir.name,
+        "type": read_text(supply_dir / "type"),
+        "status": status,
+        "online": online,
+        "capacity_pct": capacity,
+        "power_w": abs_power_w,
+        "power_now_uw": power_uw,
+        "voltage_v": round(voltage_uv / 1_000_000.0, 4) if voltage_uv is not None else None,
+        "current_a": round(current_ua / 1_000_000.0, 4) if current_ua is not None else None,
+        "energy_now_wh": round(energy_uwh / 1_000_000.0, 3) if energy_uwh is not None else None,
+        "energy_full_wh": (
+            round(energy_full_uwh / 1_000_000.0, 3) if energy_full_uwh is not None else None
+        ),
+        "energy_design_wh": (
+            round(energy_design_uwh / 1_000_000.0, 3)
+            if energy_design_uwh is not None
+            else None
+        ),
+        "temp_c": round(temp_tenth_c / 10.0, 1) if temp_tenth_c is not None else None,
+        "cycle_count": cycle_count,
+    }
+
+
+def collect_power_snapshot(sys_root: Path) -> dict[str, object]:
+    """Snapshot all power_supply entries, highlighting qcom-battmgr-bat."""
+    ps_root = sys_root / "class/power_supply"
+    supplies: dict[str, dict[str, object]] = {}
+    for entry in safe_iterdir(ps_root):
+        if safe_is_dir(entry):
+            supplies[entry.name] = read_power_supply_sample(entry)
+    primary = supplies.get("qcom-battmgr-bat")
+    if primary is None:
+        for entry in supplies.values():
+            if entry.get("type") == "Battery":
+                primary = entry
+                break
+    return {"primary_battery": primary, "supplies": supplies}
+
+
+def parse_rpmh_stats_text(text: str) -> dict[str, dict[str, int]]:
+    """Parse Linux qcom_stats master_stats / system_sleep stats text."""
+    records: dict[str, dict[str, int]] = {}
+    current: str | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if ":" in stripped and not any(
+            stripped.lower().startswith(p)
+            for p in ("count", "last ", "accumulated", "sleep")
+        ):
+            name, _, rest = stripped.partition(":")
+            name = name.strip().lower()
+            if not rest.strip():
+                current = name
+                records.setdefault(current, {})
+            else:
+                kv: dict[str, int] = {}
+                for m in re.finditer(r"([a-zA-Z0-9_]+)\s*[=:]\s*([0-9]+)", rest):
+                    kv[m.group(1).lower()] = int(m.group(2))
+                if kv:
+                    records[name] = kv
+                    current = name
+            continue
+        if current is not None:
+            m = re.match(r"([^:=]+?)\s*[:=]\s*([0-9]+)", stripped)
+            if m:
+                key = re.sub(r"[^a-z0-9]+", "_", m.group(1).strip().lower()).strip("_")
+                records[current][key] = int(m.group(2))
+    return records
+
+
+def collect_rpmh_snapshot(sys_root: Path, debugfs_root: Path) -> dict[str, object]:
+    """Read RPMH sleep residency counters from qcom_stats sysfs or debugfs."""
+    sources: list[str] = []
+    domains: dict[str, dict[str, int]] = {}
+
+    # Upstream Linux qcom_stats exposes individual files under debugfs/qcom_sleep_stats
+    # or sysfs/power/rpmh_stats/master_stats or sysfs/power/system_sleep/stats.
+    candidate_dirs = [
+        debugfs_root / "qcom_sleep_stats",
+        sys_root / "power/rpmh_stats",
+        sys_root / "power/system_sleep",
+    ]
+    for cdir in candidate_dirs:
+        for item in safe_iterdir(cdir):
+            if not safe_is_file(item):
+                continue
+            txt = read_text(item)
+            if not txt:
+                continue
+            sources.append(str(item))
+            parsed = parse_rpmh_stats_text(txt)
+            if parsed:
+                for k, v in parsed.items():
+                    domains[k] = v
+            else:
+                kv: dict[str, int] = {}
+                for line in txt.splitlines():
+                    m = re.match(r"^\s*([^:=]+?)\s*[:=]\s*([0-9]+)", line)
+                    if m:
+                        key = re.sub(
+                            r"[^a-z0-9]+", "_", m.group(1).strip().lower()
+                        ).strip("_")
+                        kv[key] = int(m.group(2))
+                if kv:
+                    domains[item.name.lower()] = kv
+
+    return {"available": bool(domains), "sources": sources, "domains": domains}
+
+
+def collect_cpuidle_snapshot(sys_root: Path) -> dict[int, dict[str, dict[str, int]]]:
+    """Snapshot per-CPU cpuidle state time_us and usage."""
+    cpu_root = sys_root / "devices/system/cpu"
+    result: dict[int, dict[str, dict[str, int]]] = {}
+    for cpu_dir in safe_glob(cpu_root, "cpu[0-9]*"):
+        suffix = cpu_dir.name[3:]
+        if not suffix.isdigit():
+            continue
+        cid = int(suffix)
+        idle_dir = cpu_dir / "cpuidle"
+        states: dict[str, dict[str, int]] = {}
+        for st in safe_glob(idle_dir, "state*"):
+            name = read_text(st / "name") or st.name
+            time_us = read_int(st / "time")
+            usage = read_int(st / "usage")
+            if time_us is not None:
+                states[name] = {
+                    "time_us": time_us,
+                    "usage": usage if usage is not None else 0,
+                }
+        if states:
+            result[cid] = states
+    return result
+
+
+def collect_proc_stat_cpu(proc_root: Path) -> dict[str, tuple[int, int]]:
+    """Read (busy_ticks, total_ticks) per CPU line from /proc/stat."""
+    txt = read_text(proc_root / "stat")
+    out: dict[str, tuple[int, int]] = {}
+    if not txt:
+        return out
+    for line in txt.splitlines():
+        if not line.startswith("cpu"):
+            continue
+        parts = line.split()
+        label = parts[0]
+        nums = [int(x) for x in parts[1:] if x.isdigit()]
+        if len(nums) >= 4:
+            idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+            total = sum(nums)
+            out[label] = (total - idle, total)
+    return out
+
+
+def collect_cpufreq_snapshot(sys_root: Path) -> dict[str, dict[str, object]]:
+    """Snapshot cpufreq policy frequencies, governors, and time_in_state."""
+    freq_root = sys_root / "devices/system/cpu/cpufreq"
+    policies: dict[str, dict[str, object]] = {}
+    for pol in safe_glob(freq_root, "policy*"):
+        if not safe_is_dir(pol):
+            continue
+        related = parse_cpulist(read_text(pol / "related_cpus") or read_text(pol / "affected_cpus"))
+        cur_khz = read_int(pol / "scaling_cur_freq")
+        min_khz = read_int(pol / "cpuinfo_min_freq")
+        max_khz = read_int(pol / "cpuinfo_max_freq")
+        gov = read_text(pol / "scaling_governor")
+        avail_gov = (read_text(pol / "scaling_available_governors") or "").split()
+        tis: dict[int, int] = {}
+        tis_text = read_text(pol / "stats/time_in_state")
+        if tis_text:
+            for line in tis_text.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    tis[int(parts[0])] = int(parts[1])
+        cluster = "cluster0" if related and max(related) < 6 else (
+            "cluster1" if related and min(related) >= 6 and max(related) < 12 else "other"
+        )
+        policies[pol.name] = {
+            "cluster": cluster,
+            "related_cpus": related,
+            "cur_mhz": round(cur_khz / 1000.0, 2) if cur_khz is not None else None,
+            "min_mhz": round(min_khz / 1000.0, 2) if min_khz is not None else None,
+            "max_mhz": round(max_khz / 1000.0, 2) if max_khz is not None else None,
+            "governor": gov,
+            "available_governors": avail_gov,
+            "time_in_state": tis,
+        }
+    return policies
+
+
+def collect_thermals(sys_root: Path) -> dict[str, object]:
+    """Read thermal_zone temperatures, critical trips, and hwmon sensors."""
+    zones: list[dict[str, object]] = []
+    thermal_root = sys_root / "class/thermal"
+    for zone in safe_glob(thermal_root, "thermal_zone*"):
+        ztype = read_text(zone / "type") or zone.name
+        temp_mc = read_int(zone / "temp")
+        trips: list[dict[str, object]] = []
+        for tpath in safe_glob(zone, "trip_point_*_type"):
+            ttype = read_text(tpath)
+            ttemp = read_int(tpath.with_name(tpath.name[:-5] + "_temp"))
+            if ttype is not None or ttemp is not None:
+                trips.append({"type": ttype, "temp_mc": ttemp})
+        zones.append(
+            {
+                "zone": zone.name,
+                "type": ztype,
+                "temp_c": round(temp_mc / 1000.0, 2) if temp_mc is not None else None,
+                "trips": trips,
+            }
+        )
+
+    temps = [z["temp_c"] for z in zones if isinstance(z["temp_c"], (int, float))]
+    cpu_temps = [
+        z["temp_c"]
+        for z in zones
+        if isinstance(z["temp_c"], (int, float)) and "cpu" in str(z["type"]).lower()
+    ]
+    hwmon: list[dict[str, object]] = []
+    hwmon_root = sys_root / "class/hwmon"
+    for hdir in safe_glob(hwmon_root, "hwmon*"):
+        name = read_text(hdir / "name") or hdir.name
+        inputs: dict[str, float] = {}
+        for inp in safe_glob(hdir, "temp*_input"):
+            val = read_int(inp)
+            if val is not None:
+                label = read_text(inp.with_name(inp.name[:-6] + "_label")) or inp.stem
+                inputs[label] = round(val / 1000.0, 2)
+        if inputs:
+            hwmon.append({"name": name, "temps_c": inputs})
+
+    return {
+        "zone_count": len(zones),
+        "max_temp_c": round(max(temps), 2) if temps else None,
+        "mean_temp_c": round(sum(temps) / len(temps), 2) if temps else None,
+        "cpu_max_temp_c": round(max(cpu_temps), 2) if cpu_temps else None,
+        "zones": zones,
+        "hwmon": hwmon,
+    }
+
+
+def collect_meminfo(proc_root: Path) -> dict[str, object]:
+    """Read MemTotal, MemAvailable, and Swap metrics from /proc/meminfo."""
+    txt = read_text(proc_root / "meminfo")
+    parsed: dict[str, int] = {}
+    if txt:
+        for line in txt.splitlines():
+            m = re.match(r"^([A-Za-z0-9_()]+):\s+(\d+)\s+kB", line)
+            if m:
+                parsed[m.group(1)] = int(m.group(2))
+    return {
+        "mem_total_mib": round(parsed["MemTotal"] / 1024.0, 1) if "MemTotal" in parsed else None,
+        "mem_available_mib": (
+            round(parsed["MemAvailable"] / 1024.0, 1) if "MemAvailable" in parsed else None
+        ),
+        "swap_total_mib": round(parsed["SwapTotal"] / 1024.0, 1) if "SwapTotal" in parsed else None,
+        "swap_free_mib": round(parsed["SwapFree"] / 1024.0, 1) if "SwapFree" in parsed else None,
+    }
+
+
+def collect_devfreq_bwmon(sys_root: Path) -> list[dict[str, object]]:
+    """Read devfreq / bwmon / LLCC frequency nodes from sysfs."""
+    entries: list[dict[str, object]] = []
+    df_root = sys_root / "class/devfreq"
+    for d in safe_iterdir(df_root):
+        if not safe_is_dir(d):
+            continue
+        entries.append(
+            {
+                "device": d.name,
+                "governor": read_text(d / "governor"),
+                "cur_freq_hz": read_int(d / "cur_freq"),
+                "min_freq_hz": read_int(d / "min_freq"),
+                "max_freq_hz": read_int(d / "max_freq"),
+            }
+        )
+    return entries
+
+
+def run_memory_benchmark(llcc_mb: int = 4, ddr_mb: int = 64, iterations: int = 6) -> dict[str, object]:
+    """Measure LLCC-sized and DDR-sized copy/read bandwidth using C-backed bytearray ops."""
+    results: dict[str, object] = {}
+    for label, size_mb in (("llcc_working_set", llcc_mb), ("ddr_working_set", ddr_mb)):
+        size_bytes = size_mb * 1024 * 1024
+        src = bytearray(os.urandom(1024 * 1024)) * size_mb
+        dst = bytearray(size_bytes)
+        # Warm-up pass to fault pages into RAM
+        dst[:] = src
+        t0 = time.perf_counter()
+        for _ in range(iterations):
+            dst[:] = src
+        dt_copy = max(time.perf_counter() - t0, 1e-9)
+
+        t1 = time.perf_counter()
+        checksum = 0
+        for _ in range(iterations):
+            checksum ^= zlib.crc32(src)
+        dt_read = max(time.perf_counter() - t1, 1e-9)
+
+        total_mb = size_mb * iterations
+        copy_mb_s = round(total_mb / dt_copy, 2)
+        read_mb_s = round(total_mb / dt_read, 2)
+        results[label] = {
+            "working_set_mib": size_mb,
+            "iterations": iterations,
+            "copy_mb_s": copy_mb_s,
+            "dram_traffic_mb_s": round(copy_mb_s * 2.0, 2),
+            "crc32_read_mb_s": read_mb_s,
+            "checksum_sample": checksum & 0xFFFFFFFF,
+        }
+    return results
+
+
+def run_cpu_compute_benchmark(duration_s: float = 0.25) -> dict[str, object]:
+    """Measure per-cluster CPU throughput via sched_setaffinity if available."""
+    def bench_one(cpus: list[int] | None) -> dict[str, object]:
+        old_aff = None
+        pinned = False
+        if cpus and hasattr(os, "sched_setaffinity"):
+            try:
+                old_aff = os.sched_getaffinity(0)
+                os.sched_setaffinity(0, set(cpus))
+                pinned = True
+            except OSError:
+                pinned = False
+        try:
+            payload = b"sgl-yoga-83qr-mahua-oryon-compute-block" * 1024
+            iters = 0
+            t0 = time.perf_counter()
+            deadline = t0 + duration_s
+            acc = 0
+            while time.perf_counter() < deadline:
+                acc ^= zlib.adler32(payload, acc)
+                iters += 1
+            elapsed = max(time.perf_counter() - t0, 1e-9)
+            mb_s = round((iters * len(payload)) / (1024 * 1024 * elapsed), 2)
+            return {
+                "pinned_cpus": cpus if pinned else None,
+                "iterations": iters,
+                "elapsed_s": round(elapsed, 4),
+                "throughput_mb_s": mb_s,
+            }
+        finally:
+            if old_aff is not None:
+                try:
+                    os.sched_setaffinity(0, old_aff)
+                except OSError:
+                    pass
+
+    return {
+        "cluster0_oryon_2_2": bench_one(list(range(0, 6))),
+        "cluster1_oryon_2_1": bench_one(list(range(6, 12))),
+    }
+
+
+def collect_nvme_inventory(sys_root: Path) -> dict[str, object]:
+    """Collect NVMe controller, PCIe link, queue, and partition inventory (no UUIDs/serials)."""
+    nvme_root = sys_root / "class/nvme"
+    controllers: list[dict[str, object]] = []
+    for ctrl in safe_iterdir(nvme_root):
+        if not safe_is_dir(ctrl):
+            continue
+        dev_link = ctrl / "device"
+        link_info: dict[str, object] = {}
+        if safe_exists(dev_link):
+            try:
+                pci_dir = dev_link.resolve()
+                link_info = {
+                    "current_link_speed": read_text(pci_dir / "current_link_speed"),
+                    "current_link_width": read_int(pci_dir / "current_link_width"),
+                    "max_link_speed": read_text(pci_dir / "max_link_speed"),
+                    "max_link_width": read_int(pci_dir / "max_link_width"),
+                }
+            except OSError:
+                pass
+        controllers.append(
+            {
+                "name": ctrl.name,
+                "model": read_text(ctrl / "model"),
+                "firmware_rev": read_text(ctrl / "firmware_rev"),
+                "state": read_text(ctrl / "state"),
+                "transport": read_text(ctrl / "transport"),
+                "pcie_link": link_info,
+            }
+        )
+
+    namespaces: list[dict[str, object]] = []
+    block_root = sys_root / "block"
+    for blk in safe_glob(block_root, "nvme*n*"):
+        if not safe_is_dir(blk):
+            continue
+        sectors = read_int(blk / "size")
+        lbs = read_int(blk / "queue/logical_block_size") or 512
+        parts: list[dict[str, object]] = []
+        for pdir in safe_glob(blk, f"{blk.name}p*"):
+            uevent = read_text(pdir / "uevent") or ""
+            partname = None
+            for line in uevent.splitlines():
+                if line.startswith("PARTNAME="):
+                    partname = line.split("=", 1)[1]
+            psize = read_int(pdir / "size")
+            parts.append(
+                {
+                    "name": pdir.name,
+                    "partname": partname,
+                    "start_sector": read_int(pdir / "start"),
+                    "size_mib": round((psize * 512) / (1024 * 1024), 1) if psize else None,
+                }
+            )
+        namespaces.append(
+            {
+                "name": blk.name,
+                "ro": read_int(blk / "ro"),
+                "removable": read_int(blk / "removable"),
+                "size_gib": round((sectors * 512) / (1024**3), 2) if sectors else None,
+                "logical_block_size": lbs,
+                "max_sectors_kb": read_int(blk / "queue/max_sectors_kb"),
+                "max_hw_sectors_kb": read_int(blk / "queue/max_hw_sectors_kb"),
+                "partitions": parts,
+            }
+        )
+
+    return {"controllers": controllers, "namespaces": namespaces}
+
+
+def run_nvme_readonly_bench(
+    dev_path: Path, mb_to_read: int = 64, chunk_mb: int = 4
+) -> dict[str, object]:
+    """Perform a strictly O_RDONLY (O_DIRECT when supported) sequential read benchmark."""
+    if not safe_exists(dev_path):
+        return {"status": "missing", "read_mb_s": None, "error": f"{dev_path} does not exist"}
+    chunk_bytes = chunk_mb * 1024 * 1024
+    flags = os.O_RDONLY | getattr(os, "O_DIRECT", 0)
+    used_direct = bool(getattr(os, "O_DIRECT", 0))
+    try:
+        fd = os.open(str(dev_path), flags)
+    except OSError:
+        used_direct = False
+        try:
+            fd = os.open(str(dev_path), os.O_RDONLY)
+        except OSError as exc:
+            return {"status": "error", "read_mb_s": None, "error": str(exc)}
+
+    total_read = 0
+    latencies_ms: list[float] = []
+    try:
+        with mmap.mmap(-1, chunk_bytes) as buf:
+            mv = memoryview(buf)
+            try:
+                t_start = time.perf_counter()
+                chunks = max(1, mb_to_read // chunk_mb)
+                for _ in range(chunks):
+                    t0 = time.perf_counter()
+                    n = (
+                        os.readv(fd, [mv])
+                        if hasattr(os, "readv")
+                        else len(os.read(fd, chunk_bytes))
+                    )
+                    latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                    if n <= 0:
+                        break
+                    total_read += n
+                elapsed = max(time.perf_counter() - t_start, 1e-9)
+            finally:
+                mv.release()
+    except OSError as exc:
+        return {"status": "error", "read_mb_s": None, "error": str(exc)}
+    finally:
+        os.close(fd)
+
+    read_mib = total_read / (1024 * 1024)
+    return {
+        "status": "ok",
+        "o_direct": used_direct,
+        "bytes_read": total_read,
+        "elapsed_s": round(elapsed, 4),
+        "read_mb_s": round(read_mib / elapsed, 2),
+        "avg_chunk_latency_ms": (
+            round(sum(latencies_ms) / len(latencies_ms), 3) if latencies_ms else None
+        ),
+    }
+
+
+def collect_usbc_status(sys_root: Path) -> dict[str, object]:
+    """Read Type-C port roles, PD state, UDC controllers, and USB device classes (no serials)."""
+    ports: list[dict[str, object]] = []
+    typec_root = sys_root / "class/typec"
+    for port in safe_glob(typec_root, "port*"):
+        if not safe_is_dir(port) or "-partner" in port.name or "-cable" in port.name:
+            continue
+        partner_dir = typec_root / f"{port.name}-partner"
+        altmodes = [
+            {
+                "svid": read_text(am / "svid"),
+                "mode": read_int(am / "mode"),
+                "active": read_text(am / "active"),
+            }
+            for am in safe_glob(port, f"{port.name}.*")
+            if safe_is_dir(am) and safe_exists(am / "svid")
+        ]
+        partner_up = safe_is_dir(partner_dir)
+        ports.append(
+            {
+                "port": port.name,
+                "data_role": read_text(port / "data_role"),
+                "power_role": read_text(port / "power_role"),
+                "power_operation_mode": read_text(port / "power_operation_mode"),
+                "vconn_source": read_text(port / "vconn_source"),
+                "usb_typec_revision": read_text(port / "usb_typec_revision"),
+                "usb_power_delivery_revision": read_text(
+                    port / "usb_power_delivery_revision"
+                ),
+                "partner_connected": partner_up,
+                "partner_supports_pd": (
+                    read_text(partner_dir / "supports_usb_power_delivery")
+                    if partner_up
+                    else None
+                ),
+                "altmodes": altmodes,
+            }
+        )
+
+    udcs: list[dict[str, object]] = []
+    udc_root = sys_root / "class/udc"
+    for udc in safe_iterdir(udc_root):
+        if safe_is_dir(udc):
+            udcs.append(
+                {
+                    "name": udc.name,
+                    "state": read_text(udc / "state"),
+                    "current_speed": read_text(udc / "current_speed"),
+                    "maximum_speed": read_text(udc / "maximum_speed"),
+                }
+            )
+
+    usb_devices: list[dict[str, object]] = []
+    usb_root = sys_root / "bus/usb/devices"
+    for dev in safe_iterdir(usb_root):
+        if not safe_is_dir(dev) or ":" in dev.name:
+            continue
+        vid = read_text(dev / "idVendor")
+        pid = read_text(dev / "idProduct")
+        if vid or pid:
+            usb_devices.append(
+                {
+                    "bus_id": dev.name,
+                    "vendor_id": vid,
+                    "product_id": pid,
+                    "speed_mbps": read_text(dev / "speed"),
+                    "product": read_text(dev / "product"),
+                }
+            )
+
+    return {"port_count": len(ports), "ports": ports, "udcs": udcs, "usb_devices": usb_devices}
+
+
+def collect_audio_status(sys_root: Path, proc_root: Path) -> dict[str, object]:
+    """Read ALSA sound card status without serial identifiers."""
+    cards: list[dict[str, object]] = []
+    sound_root = sys_root / "class/sound"
+    for card in safe_glob(sound_root, "card[0-9]*"):
+        if not safe_is_dir(card):
+            continue
+        driver = None
+        drv_link = card / "device/driver"
+        if safe_exists(drv_link):
+            try:
+                driver = drv_link.resolve().name
+            except OSError:
+                pass
+        cards.append(
+            {
+                "card": card.name,
+                "id": read_text(card / "id"),
+                "number": read_int(card / "number"),
+                "driver": driver,
+            }
+        )
+    asound_cards = read_text(proc_root / "asound/cards")
+    return {
+        "card_count": len(cards),
+        "cards": cards,
+        "proc_asound_cards": asound_cards.splitlines() if asound_cards else [],
+    }
+
+
+def compute_rpmh_deltas(
+    start: dict[str, object], end: dict[str, object], window_s: float
+) -> dict[str, object]:
+    """Compute RPMH subsystem sleep residency % and entry counts across a window."""
+    s_domains = start.get("domains", {})
+    e_domains = end.get("domains", {})
+    if not isinstance(s_domains, dict) or not isinstance(e_domains, dict):
+        return {"available": False, "domains": {}}
+
+    window_ms = max(window_s * 1000.0, 0.0)
+    # Linux qcom_stats reports accumulated_duration in ms on modern kernels or
+    # 19.2 MHz timer ticks (19200 ticks/ms) on older/master_stats interfaces.
+    # A millisecond delta cannot exceed the elapsed wall-clock window beyond
+    # minor sampling jitter (~5% + 50 ms), whereas 19.2 MHz ticks are 19200x larger.
+    tick_threshold = max(window_ms * 1.05 + 50.0, 50.0)
+
+    raw_deltas: dict[str, int] = {}
+    for name, e_vals in e_domains.items():
+        s_vals = s_domains.get(name, {})
+        if not isinstance(e_vals, dict) or not isinstance(s_vals, dict):
+            continue
+        acc_key = next(
+            (k for k in e_vals if "accumulated" in k or "duration" in k), None
+        )
+        if acc_key and acc_key in s_vals:
+            raw_deltas[name] = max(0, int(e_vals[acc_key]) - int(s_vals[acc_key]))
+
+    sources = end.get("sources", [])
+    source_dirs = (
+        {Path(str(s)).parent for s in sources}
+        if isinstance(sources, list)
+        else set()
+    )
+    single_source_family = len(source_dirs) <= 1
+    snapshot_in_ticks = single_source_family and any(
+        delta > tick_threshold for delta in raw_deltas.values()
+    )
+
+    out_domains: dict[str, dict[str, object]] = {}
+    for name, e_vals in e_domains.items():
+        s_vals = s_domains.get(name, {})
+        if not isinstance(e_vals, dict) or not isinstance(s_vals, dict):
+            continue
+        c0 = int(s_vals.get("count", 0))
+        c1 = int(e_vals.get("count", 0))
+        residency_pct = None
+        delta_ms = None
+        if name in raw_deltas:
+            raw_delta = raw_deltas[name]
+            use_ticks = snapshot_in_ticks or (raw_delta > tick_threshold)
+            delta_ms = raw_delta / 19200.0 if use_ticks else float(raw_delta)
+            if window_ms > 0.0:
+                residency_pct = round(min(100.0, (delta_ms / window_ms) * 100.0), 2)
+            elif delta_ms == 0.0:
+                residency_pct = 0.0
+        out_domains[name] = {
+            "count_delta": max(0, c1 - c0),
+            "accumulated_delta_ms": round(delta_ms, 2) if delta_ms is not None else None,
+            "residency_pct": residency_pct,
+        }
+    return {
+        "available": bool(out_domains),
+        "sources": sources,
+        "domains": out_domains,
+    }
+
+
+def compute_cpuidle_deltas(
+    start: dict[int, dict[str, dict[str, int]]],
+    end: dict[int, dict[str, dict[str, int]]],
+    window_s: float,
+) -> dict[str, object]:
+    """Summarize cluster0 and cluster1 CPUidle residency percentages."""
+    window_us = max(window_s * 1_000_000.0, 1.0)
+    clusters: dict[str, dict[str, list[float]]] = {"cluster0": {}, "cluster1": {}}
+    for cid, states in end.items():
+        cname = "cluster0" if cid < 6 else ("cluster1" if cid < 12 else None)
+        if cname is None or cid not in start:
+            continue
+        for sname, vals in states.items():
+            if sname not in start[cid]:
+                continue
+            dt_us = max(0, vals["time_us"] - start[cid][sname]["time_us"])
+            pct = min(100.0, (dt_us / window_us) * 100.0)
+            clusters[cname].setdefault(sname, []).append(pct)
+    summary: dict[str, dict[str, float]] = {}
+    for cname, states in clusters.items():
+        summary[cname] = {
+            sname: round(sum(pcts) / len(pcts), 2)
+            for sname, pcts in states.items()
+            if pcts
+        }
+    return summary
+
+
+def compute_cpu_utilization(
+    start: dict[str, tuple[int, int]], end: dict[str, tuple[int, int]]
+) -> dict[str, float]:
+    """Compute overall, cluster0, and cluster1 CPU busy percentages."""
+    def busy_pct(keys: list[str]) -> float | None:
+        d_busy = 0
+        d_total = 0
+        for k in keys:
+            if k in start and k in end:
+                d_busy += max(0, end[k][0] - start[k][0])
+                d_total += max(0, end[k][1] - start[k][1])
+        return round((d_busy / d_total) * 100.0, 2) if d_total > 0 else None
+
+    out: dict[str, float] = {}
+    for label, keys in (
+        ("total_busy_pct", ["cpu"]),
+        ("cluster0_busy_pct", [f"cpu{i}" for i in range(0, 6)]),
+        ("cluster1_busy_pct", [f"cpu{i}" for i in range(6, 12)]),
+    ):
+        val = busy_pct(keys)
+        if val is not None:
+            out[label] = val
+    return out
+
+
+def populate_mock_fixture(base: Path) -> tuple[Path, Path, Path, Path]:
+    """Create a deterministic synthetic Yoga 83QR Mahua sysfs/procfs/debugfs/dev tree."""
+    sys_r = base / "sys"
+    proc_r = base / "proc"
+    dbg_r = base / "debugfs"
+    dev_r = base / "dev"
+    for d in (sys_r, proc_r, dbg_r, dev_r):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Device tree
+    dt = proc_r / "device-tree"
+    dt.mkdir(parents=True)
+    (dt / "compatible").write_bytes(b"lenovo,yoga-slim7x-gen11\x00qcom,mahua\x00")
+    (dt / "model").write_bytes(b"Lenovo Yoga Slim 7x Gen 11 (83QR X2E-80-100 Mahua)\x00")
+    pinctrl = dt / "soc@0/pinctrl@f100000"
+    pinctrl.mkdir(parents=True)
+    (pinctrl / "gpio-reserved-ranges").write_bytes(
+        struct.pack(">8I", *EXPECTED_GPIO_RESERVED)
+    )
+    cpus_dt = dt / "cpus"
+    (cpus_dt / "cpu-map/cluster0").mkdir(parents=True)
+    (cpus_dt / "cpu-map/cluster1").mkdir(parents=True)
+    for c in range(2):
+        for i in range(6):
+            (cpus_dt / f"cpu@{(c << 16) + (i << 8):x}").mkdir()
+            (cpus_dt / f"cpu-map/cluster{c}/core{i}").mkdir()
+
+    # DMI (safe product_name only)
+    dmi = sys_r / "class/dmi/id"
+    dmi.mkdir(parents=True)
+    (dmi / "product_name").write_text("83QR\n")
+
+    # CPU online + cpufreq + cpuidle
+    cpu_sys = sys_r / "devices/system/cpu"
+    cpu_sys.mkdir(parents=True)
+    (cpu_sys / "online").write_text("0-11\n")
+    for pol_id, rel, cur_f, max_f in (
+        ("policy0", "0-5", 1900800, 3417600),
+        ("policy6", "6-11", 2688000, 4416000),
+    ):
+        pdir = cpu_sys / "cpufreq" / pol_id
+        (pdir / "stats").mkdir(parents=True)
+        (pdir / "related_cpus").write_text(f"{rel}\n")
+        (pdir / "scaling_cur_freq").write_text(f"{cur_f}\n")
+        (pdir / "cpuinfo_min_freq").write_text("729600\n")
+        (pdir / "cpuinfo_max_freq").write_text(f"{max_f}\n")
+        (pdir / "scaling_governor").write_text("schedutil\n")
+        (pdir / "scaling_available_governors").write_text("schedutil performance powersave\n")
+        (pdir / "stats/time_in_state").write_text(f"729600 4200\n{cur_f} 1800\n{max_f} 250\n")
+    for cid in range(12):
+        st0 = cpu_sys / f"cpu{cid}/cpuidle/state0"
+        st1 = cpu_sys / f"cpu{cid}/cpuidle/state1"
+        st0.mkdir(parents=True)
+        st1.mkdir(parents=True)
+        (st0 / "name").write_text("WFI\n")
+        (st0 / "time").write_text("1200000\n")
+        (st0 / "usage").write_text("3500\n")
+        (st1 / "name").write_text("oryon-pc\n")
+        (st1 / "time").write_text("85000000\n")
+        (st1 / "usage").write_text("9200\n")
+
+    # /proc/stat & /proc/meminfo
+    stat_lines = ["cpu  12000 0 3000 285000 0 0 0 0 0 0"]
+    for cid in range(12):
+        stat_lines.append(f"cpu{cid} 1000 0 250 23750 0 0 0 0 0 0")
+    (proc_r / "stat").write_text("\n".join(stat_lines) + "\n")
+    (proc_r / "meminfo").write_text(
+        "MemTotal:       32400000 kB\nMemAvailable:   28100000 kB\n"
+        "SwapTotal:             0 kB\nSwapFree:              0 kB\n"
+    )
+
+    # Power supply
+    bat = sys_r / "class/power_supply/qcom-battmgr-bat"
+    bat.mkdir(parents=True)
+    (bat / "type").write_text("Battery\n")
+    (bat / "status").write_text("Discharging\n")
+    (bat / "capacity").write_text("84\n")
+    (bat / "power_now").write_text("-7850000\n")
+    (bat / "voltage_now").write_text("12150000\n")
+    (bat / "current_now").write_text("-646090\n")
+    (bat / "energy_now").write_text("58800000\n")
+    (bat / "energy_full").write_text("70000000\n")
+    (bat / "energy_full_design").write_text("70000000\n")
+    (bat / "temp").write_text("298\n")
+    (bat / "cycle_count").write_text("4\n")
+
+    # RPMH sleep stats
+    rpmh = dbg_r / "qcom_sleep_stats"
+    rpmh.mkdir(parents=True)
+    (rpmh / "aosd").write_text("count: 142\naccumulated_duration: 185400\n")
+    (rpmh / "cxsd").write_text("count: 138\naccumulated_duration: 181200\n")
+    (rpmh / "ddrd").write_text("count: 210\naccumulated_duration: 179100\n")
+
+    # Thermals (all critical trips == 115000 mC)
+    for idx, (ztype, temp_mc) in enumerate(
+        (
+            ("aoss-0-thermal", 38400),
+            ("cpu-0-0-0-thermal", 43200),
+            ("cpu-1-0-0-thermal", 46100),
+            ("ddr-0-thermal", 39800),
+            ("gpu-0-thermal", 40500),
+        )
+    ):
+        z = sys_r / f"class/thermal/thermal_zone{idx}"
+        z.mkdir(parents=True)
+        (z / "type").write_text(f"{ztype}\n")
+        (z / "temp").write_text(f"{temp_mc}\n")
+        (z / "trip_point_0_type").write_text("critical\n")
+        (z / "trip_point_0_temp").write_text("115000\n")
+
+    # Devfreq / bwmon
+    df = sys_r / "class/devfreq/100c400.pmu"
+    df.mkdir(parents=True)
+    (df / "governor").write_text("bwmon\n")
+    (df / "cur_freq").write_text("6835200000\n")
+    (df / "min_freq").write_text("800000000\n")
+    (df / "max_freq").write_text("21332000000\n")
+
+    # NVMe
+    nvme_pci = sys_r / "devices/platform/soc@0/1b40000.pcie/pci0005:00/0005:01:00.0"
+    nvme_pci.mkdir(parents=True)
+    (nvme_pci / "current_link_speed").write_text("16.0 GT/s PCIe\n")
+    (nvme_pci / "current_link_width").write_text("4\n")
+    (nvme_pci / "max_link_speed").write_text("16.0 GT/s PCIe\n")
+    (nvme_pci / "max_link_width").write_text("4\n")
+    nvme_c = sys_r / "class/nvme/nvme0"
+    nvme_c.mkdir(parents=True)
+    (nvme_c / "model").write_text("SanDisk Mock NVMe 1TB\n")
+    (nvme_c / "firmware_rev").write_text("MOCK1.0\n")
+    (nvme_c / "state").write_text("live\n")
+    (nvme_c / "transport").write_text("pcie\n")
+    (nvme_c / "device").symlink_to(nvme_pci)
+    blk = sys_r / "block/nvme0n1"
+    (blk / "queue").mkdir(parents=True)
+    (blk / "ro").write_text("1\n")
+    (blk / "removable").write_text("0\n")
+    (blk / "size").write_text("2000409264\n")
+    (blk / "queue/logical_block_size").write_text("512\n")
+    (blk / "queue/max_sectors_kb").write_text("1024\n")
+    (blk / "queue/max_hw_sectors_kb").write_text("2048\n")
+    p1 = blk / "nvme0n1p1"
+    p1.mkdir()
+    (p1 / "start").write_text("2048\n")
+    (p1 / "size").write_text("1048576\n")
+    (p1 / "uevent").write_text("PARTNAME=EFI System Partition\n")
+    (dev_r / "nvme0n1").write_bytes(b"\x00" * (8 * 1024 * 1024))
+
+    # USB-C & Audio
+    for pidx in range(3):
+        p = sys_r / f"class/typec/port{pidx}"
+        p.mkdir(parents=True)
+        (p / "data_role").write_text("[host] device\n")
+        (p / "power_role").write_text("[source] sink\n")
+        (p / "power_operation_mode").write_text("usb_power_delivery\n" if pidx == 0 else "default\n")
+        (p / "vconn_source").write_text("no\n")
+        (p / "usb_typec_revision").write_text("1.3\n")
+        (p / "usb_power_delivery_revision").write_text("3.1\n")
+    snd = sys_r / "class/sound/card0"
+    snd.mkdir(parents=True)
+    (snd / "id").write_text("YogaSlim7x\n")
+    (snd / "number").write_text("0\n")
+    (proc_r / "asound").mkdir(parents=True)
+    (proc_r / "asound/cards").write_text(" 0 [YogaSlim7x     ]: glymur-sndcard - GLYMUR-LENOVO-Yoga-Slim7x\n")
+
+    return sys_r, proc_r, dbg_r, dev_r
+
+
+def run_collection(args: argparse.Namespace) -> dict[str, object]:
+    """Execute preflight, window telemetry sampling, optional benchmarks, and sanitization."""
+    mode = args.mode
+    window_s = args.window if args.window is not None else DEFAULT_WINDOW_BY_MODE[mode]
+
+    if mode == "mock":
+        with tempfile.TemporaryDirectory(prefix="sgl-hw-bench-mock-") as tmp:
+            sys_root, proc_root, debugfs_root, dev_root = populate_mock_fixture(Path(tmp))
+            return _collect_from_roots(
+                mode=mode,
+                window_s=window_s,
+                sys_root=sys_root,
+                proc_root=proc_root,
+                debugfs_root=debugfs_root,
+                dev_root=dev_root,
+                nvme_raw=args.nvme_raw,
+                nvme_dev=args.nvme_dev,
+                nvme_mb=min(args.nvme_mb, 8),
+                skip_mem=args.skip_mem,
+                allow_non_83qr=args.allow_non_83qr,
+            )
+
+    return _collect_from_roots(
+        mode=mode,
+        window_s=window_s,
+        sys_root=Path(args.sysfs),
+        proc_root=Path(args.proc),
+        debugfs_root=Path(args.debugfs),
+        dev_root=Path(args.dev),
+        nvme_raw=args.nvme_raw,
+        nvme_dev=args.nvme_dev,
+        nvme_mb=args.nvme_mb,
+        skip_mem=args.skip_mem,
+        allow_non_83qr=args.allow_non_83qr,
+    )
+
+
+def _collect_from_roots(
+    *,
+    mode: str,
+    window_s: float,
+    sys_root: Path,
+    proc_root: Path,
+    debugfs_root: Path,
+    dev_root: Path,
+    nvme_raw: bool,
+    nvme_dev: str | None,
+    nvme_mb: int,
+    skip_mem: bool,
+    allow_non_83qr: bool,
+) -> dict[str, object]:
+    preflight = check_preflight(sys_root, proc_root, allow_non_83qr=allow_non_83qr)
+
+    # Start window snapshots
+    power_start = collect_power_snapshot(sys_root)
+    rpmh_start = collect_rpmh_snapshot(sys_root, debugfs_root)
+    idle_start = collect_cpuidle_snapshot(sys_root)
+    stat_start = collect_proc_stat_cpu(proc_root)
+    thermals_start = collect_thermals(sys_root)
+
+    power_samples: list[float] = []
+    if power_start["primary_battery"] and power_start["primary_battery"].get("power_w") is not None:
+        power_samples.append(float(power_start["primary_battery"]["power_w"]))
+
+    # Sample across window (for battery/quick/mock, sample quietly; for perf, run workloads inside/after)
+    steps = max(1, min(10, int(round(window_s))))
+    step_sleep = window_s / steps if window_s > 0 else 0.0
+    for _ in range(steps):
+        if step_sleep > 0:
+            time.sleep(step_sleep)
+        snap = collect_power_snapshot(sys_root)
+        pb = snap["primary_battery"]
+        if pb and pb.get("power_w") is not None:
+            power_samples.append(float(pb["power_w"]))
+
+    power_end = collect_power_snapshot(sys_root)
+    rpmh_end = collect_rpmh_snapshot(sys_root, debugfs_root)
+    idle_end = collect_cpuidle_snapshot(sys_root)
+    stat_end = collect_proc_stat_cpu(proc_root)
+    cpufreq_end = collect_cpufreq_snapshot(sys_root)
+    thermals_end = collect_thermals(sys_root)
+
+    # Power summary
+    pb_end = power_end["primary_battery"]
+    pb_start = power_start["primary_battery"]
+    energy_delta_w = None
+    if (
+        pb_start
+        and pb_end
+        and pb_start.get("energy_now_wh") is not None
+        and pb_end.get("energy_now_wh") is not None
+        and window_s > 0
+    ):
+        wh_diff = float(pb_start["energy_now_wh"]) - float(pb_end["energy_now_wh"])
+        if wh_diff != 0.0:
+            energy_delta_w = round(wh_diff / (window_s / 3600.0), 3)
+
+    power_summary = {
+        "window_s": round(window_s, 3),
+        "primary_battery": pb_end,
+        "supplies": power_end["supplies"],
+        "mean_power_w": (
+            round(sum(power_samples) / len(power_samples), 4) if power_samples else None
+        ),
+        "min_power_w": round(min(power_samples), 4) if power_samples else None,
+        "max_power_w": round(max(power_samples), 4) if power_samples else None,
+        "energy_delta_power_w": energy_delta_w,
+    }
+
+    # Optional microbenchmarks
+    cpu_bench = None
+    mem_bench = None
+    if mode == "perf":
+        cpu_bench = run_cpu_compute_benchmark(duration_s=0.25)
+        if not skip_mem:
+            mem_bench = run_memory_benchmark(llcc_mb=4, ddr_mb=64, iterations=4)
+    elif mode == "mock" and not skip_mem:
+        cpu_bench = run_cpu_compute_benchmark(duration_s=0.05)
+        mem_bench = run_memory_benchmark(llcc_mb=2, ddr_mb=8, iterations=2)
+
+    nvme_inv = collect_nvme_inventory(sys_root)
+    target_nvme = Path(nvme_dev) if nvme_dev else (dev_root / "nvme0n1")
+    if nvme_raw or mode == "mock":
+        nvme_bench = run_nvme_readonly_bench(target_nvme, mb_to_read=nvme_mb, chunk_mb=4)
+    else:
+        nvme_bench = {
+            "status": "skipped",
+            "reason": "pass --nvme-raw for strictly O_RDONLY O_DIRECT sequential read test",
+            "read_mb_s": None,
+        }
+
+    report = {
+        "schema": SCHEMA_VERSION,
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "mode": mode,
+        "hardware_verified": bool(preflight["verified"] and mode != "mock"),
+        "preflight": preflight,
+        "power": power_summary,
+        "sleep": {
+            "rpmh": compute_rpmh_deltas(rpmh_start, rpmh_end, window_s),
+            "cpuidle_residency_pct": compute_cpuidle_deltas(idle_start, idle_end, window_s),
+        },
+        "cpu": {
+            "utilization": compute_cpu_utilization(stat_start, stat_end),
+            "policies": cpufreq_end,
+            "compute_benchmark": cpu_bench,
+        },
+        "thermals": {
+            "start_max_temp_c": thermals_start["max_temp_c"],
+            "end": thermals_end,
+        },
+        "memory": {
+            "meminfo": collect_meminfo(proc_root),
+            "devfreq_bwmon": collect_devfreq_bwmon(sys_root),
+            "bandwidth_benchmark": mem_bench,
+        },
+        "nvme": {
+            "inventory": nvme_inv,
+            "read_benchmark": nvme_bench,
+        },
+        "usbc": collect_usbc_status(sys_root),
+        "audio": collect_audio_status(sys_root, proc_root),
+        "sanitization": {
+            "allowlist_only": True,
+            "stripped_fields": ["serial", "mac", "uuid", "partuuid", "wwid", "hostname", "user"],
+        },
+    }
+    return sanitize_report(report)  # type: ignore[return-value]
+
+
+def verify_report(report: dict[str, object]) -> tuple[bool, list[str]]:
+    """Validate report schema, Mahua safety invariants, and zero-PII compliance."""
+    issues: list[str] = []
+    required_keys = (
+        "schema",
+        "timestamp_utc",
+        "mode",
+        "preflight",
+        "power",
+        "sleep",
+        "cpu",
+        "thermals",
+        "memory",
+        "nvme",
+        "usbc",
+        "audio",
+        "sanitization",
+    )
+    if report.get("schema") != SCHEMA_VERSION:
+        issues.append(f"Unexpected schema {report.get('schema')!r}; expected {SCHEMA_VERSION!r}")
+    for key in required_keys:
+        if key not in report:
+            issues.append(f"Missing top-level section: {key}")
+
+    preflight = report.get("preflight", {})
+    if isinstance(preflight, dict):
+        if report.get("hardware_verified") is True and preflight.get("verified") is not True:
+            issues.append("hardware_verified=True requires preflight.verified=True")
+        if preflight.get("verified") is True:
+            if preflight.get("online_cpus") != EXPECTED_ONLINE_CPUS:
+                issues.append("Verified report must have online_cpus == 0..11")
+            if not preflight.get("gpio65_ec_reset_reserved"):
+                issues.append("Verified report missing TLMM GPIO 65 EC reset reservation")
+            if preflight.get("critical_trip_violations"):
+                issues.append("Verified report has thermal critical trips > 115000 mC")
+    else:
+        issues.append("preflight must be an object")
+
+    def scan_pii(node: object, path: str = "$") -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if FORBIDDEN_KEY_RE.search(str(k)):
+                    issues.append(f"Forbidden PII key at {path}.{k}")
+                scan_pii(v, f"{path}.{k}")
+        elif isinstance(node, list):
+            for idx, v in enumerate(node):
+                scan_pii(v, f"{path}[{idx}]")
+        elif isinstance(node, str):
+            if MAC_RE.search(node):
+                issues.append(f"Unredacted MAC address at {path}")
+            if UUID_RE.search(node):
+                issues.append(f"Unredacted UUID at {path}")
+            if HOME_PATH_RE.search(node):
+                issues.append(f"Unredacted home path at {path}")
+
+    scan_pii(report)
+    return (not issues), issues
+
+
+def extract_metric(report: dict[str, object], dotted: str) -> float | None:
+    """Safely navigate a dotted path in a JSON report and return float if numeric."""
+    cur: object = report
+    for part in dotted.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    if isinstance(cur, (int, float)) and not isinstance(cur, bool):
+        return float(cur)
+    return None
+
+
+def diff_reports(base: dict[str, object], target: dict[str, object]) -> dict[str, object]:
+    """Compare two hardware telemetry reports and classify improvements/regressions."""
+    # (label, dotted_path, direction: 'higher' | 'lower')
+    metrics = [
+        ("battery_mean_power_w", "power.mean_power_w", "lower"),
+        ("rpmh_aosd_residency_pct", "sleep.rpmh.domains.aosd.residency_pct", "higher"),
+        ("rpmh_cxsd_residency_pct", "sleep.rpmh.domains.cxsd.residency_pct", "higher"),
+        ("thermal_max_c", "thermals.end.max_temp_c", "lower"),
+        ("thermal_cpu_max_c", "thermals.end.cpu_max_temp_c", "lower"),
+        ("ddr_copy_mb_s", "memory.bandwidth_benchmark.ddr_working_set.copy_mb_s", "higher"),
+        ("llcc_copy_mb_s", "memory.bandwidth_benchmark.llcc_working_set.copy_mb_s", "higher"),
+        ("nvme_read_mb_s", "nvme.read_benchmark.read_mb_s", "higher"),
+        ("cluster0_compute_mb_s", "cpu.compute_benchmark.cluster0_oryon_2_2.throughput_mb_s", "higher"),
+        ("cluster1_compute_mb_s", "cpu.compute_benchmark.cluster1_oryon_2_1.throughput_mb_s", "higher"),
+        ("usbc_ports", "usbc.port_count", "higher"),
+        ("audio_cards", "audio.card_count", "higher"),
+    ]
+    comparisons: list[dict[str, object]] = []
+    regressions: list[str] = []
+    for label, path, direction in metrics:
+        v0 = extract_metric(base, path)
+        v1 = extract_metric(target, path)
+        if v0 is None or v1 is None:
+            continue
+        delta = round(v1 - v0, 4)
+        pct = round((delta / v0) * 100.0, 2) if v0 != 0 else None
+        if abs(delta) < 1e-6 or (pct is not None and abs(pct) < 2.0):
+            verdict = "unchanged"
+        elif (direction == "higher" and delta > 0) or (direction == "lower" and delta < 0):
+            verdict = "improved"
+        else:
+            verdict = "regressed"
+            if pct is None or abs(pct) >= 5.0:
+                regressions.append(label)
+        comparisons.append(
+            {
+                "metric": label,
+                "base": v0,
+                "target": v1,
+                "delta": delta,
+                "delta_pct": pct,
+                "direction": direction,
+                "verdict": verdict,
+            }
+        )
+    return {
+        "schema": SCHEMA_VERSION,
+        "base_timestamp": base.get("timestamp_utc"),
+        "target_timestamp": target.get("timestamp_utc"),
+        "regressions": regressions,
+        "comparisons": comparisons,
+    }
+
+
+def print_human_summary(report: dict[str, object]) -> None:
+    """Print a concise human-readable telemetry summary table to stdout."""
+    pf = report["preflight"]
+    pw = report["power"]
+    pb = pw.get("primary_battery") or {}
+    th = report["thermals"]["end"]
+    nv = report["nvme"]["read_benchmark"]
+    mem_b = report["memory"].get("bandwidth_benchmark") or {}
+    usbc = report["usbc"]
+    audio = report["audio"]
+
+    print(f"SGL-HW-BENCH ({report['mode']}) | verified={pf['verified']} | board={pf['board_compatible']}")
+    print(
+        f"  CPU      online={len(pf['online_cpus'])} cores  gpio65_ec_reset={pf['gpio65_ec_reset_reserved']}"
+    )
+    print(
+        f"  Battery  status={pb.get('status')} cap={pb.get('capacity_pct')}% "
+        f"mean_power={pw.get('mean_power_w')} W"
+    )
+    print(
+        f"  Thermals zones={th.get('zone_count')} max={th.get('max_temp_c')} C "
+        f"cpu_max={th.get('cpu_max_temp_c')} C"
+    )
+    if mem_b:
+        ddr = mem_b.get("ddr_working_set", {})
+        llcc = mem_b.get("llcc_working_set", {})
+        print(
+            f"  Memory   LLCC copy={llcc.get('copy_mb_s')} MB/s  "
+            f"DDR copy={ddr.get('copy_mb_s')} MB/s"
+        )
+    print(f"  NVMe     read_bench={nv.get('status')} ({nv.get('read_mb_s')} MB/s)")
+    print(f"  I/O      usbc_ports={usbc.get('port_count')}  audio_cards={audio.get('card_count')}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build argument parser supporting both direct --mode and collect/diff/verify subcommands."""
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--mode",
+        choices=("quick", "battery", "perf", "mock"),
+        default=None,
+        help="Execution mode (default: quick; mock uses synthetic 83QR sysfs/procfs fixture)",
+    )
+    common.add_argument(
+        "--profile",
+        choices=("baseline", "battery", "performance"),
+        default=None,
+        help="Alias for --mode (baseline->quick, battery->battery, performance->perf)",
+    )
+    common.add_argument("--window", type=float, default=None, help="Sampling window in seconds")
+    common.add_argument("--sysfs", default="/sys", help="Sysfs root path")
+    common.add_argument("--proc", default="/proc", help="Procfs root path")
+    common.add_argument("--debugfs", default="/sys/kernel/debug", help="Debugfs root path")
+    common.add_argument("--dev", default="/dev", help="Dev root path")
+    common.add_argument(
+        "--nvme-raw",
+        action="store_true",
+        help="Run strictly O_RDONLY O_DIRECT sequential read benchmark on NVMe",
+    )
+    common.add_argument("--nvme-dev", default=None, help="Explicit NVMe device path to read")
+    common.add_argument("--nvme-mb", type=int, default=64, help="MiB to read when --nvme-raw is set")
+    common.add_argument("--skip-mem", action="store_true", help="Skip DDR/LLCC bandwidth benchmark")
+    common.add_argument(
+        "--allow-non-83qr",
+        action="store_true",
+        help="Continue with unverified status when board is not a Mahua 12-core Yoga 83QR",
+    )
+    common.add_argument("--json", action="store_true", help="Print JSON report to stdout")
+    common.add_argument("--out", default=None, help="Write sanitized JSON report to FILE")
+
+    parser = argparse.ArgumentParser(
+        prog="sgl-hw-bench",
+        description="Yoga 83QR (Mahua) hardware telemetry & benchmark runner",
+        parents=[common],
+    )
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("collect", parents=[common], help="Collect telemetry and benchmarks")
+
+    p_diff = sub.add_parser("diff", help="Compare two sanitized JSON reports")
+    p_diff.add_argument("base", help="Baseline JSON report")
+    p_diff.add_argument("target", help="Target JSON report")
+    p_diff.add_argument("--json", action="store_true", help="Print JSON diff")
+    p_diff.add_argument("--strict", action="store_true", help="Exit 1 on >=5% regression")
+
+    p_ver = sub.add_parser("verify", help="Verify report schema, Mahua invariants, and zero-PII")
+    p_ver.add_argument("report", help="JSON report file to verify")
+    p_ver.add_argument("--json", action="store_true", help="Print JSON verification result")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "verify":
+        data = json.loads(Path(args.report).read_text(encoding="utf-8"))
+        ok, issues = verify_report(data)
+        if args.json:
+            print(json.dumps({"ok": ok, "issues": issues}, indent=2))
+        else:
+            print("PASS: report verified (schema + Mahua invariants + zero-PII)" if ok else "FAIL: " + "; ".join(issues))
+        return 0 if ok else 1
+
+    if args.command == "diff":
+        base = json.loads(Path(args.base).read_text(encoding="utf-8"))
+        target = json.loads(Path(args.target).read_text(encoding="utf-8"))
+        res = diff_reports(base, target)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            for item in res["comparisons"]:
+                print(
+                    f"{item['metric']:24s} base={item['base']} target={item['target']} "
+                    f"delta={item['delta']} ({item['delta_pct']}%) [{item['verdict']}]"
+                )
+        if args.strict and res["regressions"]:
+            return 1
+        return 0
+
+    if args.mode is None:
+        args.mode = PROFILE_TO_MODE.get(args.profile, "quick") if args.profile else "quick"
+
+    try:
+        report = run_collection(args)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    ok, issues = verify_report(report)
+    if not ok:
+        print(f"ERROR: internal verification failed: {'; '.join(issues)}", file=sys.stderr)
+        return 1
+
+    rendered = json.dumps(report, indent=2) + "\n"
+    if args.out:
+        Path(args.out).write_text(rendered, encoding="utf-8")
+
+    if args.json or not args.out:
+        if args.json:
+            sys.stdout.write(rendered)
+        else:
+            print_human_summary(report)
+    else:
+        print_human_summary(report)
+        print(f"Wrote sanitized JSON report to {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
