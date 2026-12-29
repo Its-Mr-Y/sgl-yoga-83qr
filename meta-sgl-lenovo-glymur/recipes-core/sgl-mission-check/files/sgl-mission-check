@@ -1,0 +1,1000 @@
+#!/bin/sh
+# Space Grade Linux (SGL) — Lenovo Yoga Slim 7x Gen 11 (83QR) Mission-Readiness Check
+# Qualcomm X2E-80-100 Mahua (12-core 2x6: Cluster 0 HK 0-5, Cluster 1 RT 6-11)
+#
+# Additive runtime hardware & RT verification tool. Does not replace or modify
+# the VM-only PID 1 smoke probe (/usr/sbin/sgl-system-check).
+#
+# Inspects:
+#   1. 12-core Mahua topology & board invariants
+#   2. Clock synchronization & RTC health
+#   3. LUKS2 encrypted root mapping
+#   4. Thermal margins & critical trip ceiling (<= 115000 mC)
+#   5. Battery / AC power supply state
+#   6. Hardware watchdog (APSS WDT) status
+#   7. Space ROS / cFS / F Prime RT CPU & IRQ isolation
+
+set -u
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+
+SYS=${SGL_MISSION_SYS:-/sys}
+PROC=${SGL_MISSION_PROC:-/proc}
+DEV=${SGL_MISSION_DEV:-/dev}
+RUN=${SGL_MISSION_RUN:-/run}
+OS_RELEASE=${SGL_MISSION_OS_RELEASE:-}
+
+HK_CPUS=${SGL_MISSION_HK_CPUS:-0-5}
+RT_CPUS=${SGL_MISSION_RT_CPUS:-6-11}
+PROFILE=${SGL_MISSION_PROFILE:-auto}
+STRICT=0
+JSON_OUT=0
+
+PASS_COUNT=0
+WARN_COUNT=0
+FAIL_COUNT=0
+JSON_ITEMS=""
+
+usage() {
+    cat <<'EOF'
+Usage: sgl-mission-check [OPTIONS]
+
+Inspect Lenovo Yoga 83QR (Qualcomm X2E-80-100 Mahua) mission readiness across
+topology, clock sync, LUKS root, thermal margins, battery/AC, WDT, and RT isolation.
+
+Options:
+  --profile MODE   Expected workstation profile: auto (default), hw-full, spaceros-rt
+  --rt             Shorthand for --profile spaceros-rt
+  --hk-cpus LIST   Housekeeping CPU range (default: 0-5)
+  --rt-cpus LIST   Real-time CPU range (default: 6-11)
+  --strict         Exit non-zero on warnings as well as failures
+  --json           Emit machine-readable JSON report
+  -h, --help       Show this help message
+EOF
+}
+
+die() {
+    printf 'sgl-mission-check: error: %s\n' "$1" >&2
+    exit 2
+}
+
+read_trimmed() {
+    if [ -r "$1" ]; then
+        tr -d '\000\r\n' < "$1" 2>/dev/null || true
+    fi
+}
+
+json_escape() {
+    awk 'BEGIN {
+        s = ARGV[1]
+        gsub(/\\/, "\\\\", s)
+        gsub(/"/, "\\\"", s)
+        gsub(/\t/, "\\t", s)
+        gsub(/\r/, "", s)
+        gsub(/\n/, " ", s)
+        printf "%s", s
+        exit 0
+    }' "$1"
+}
+
+record_check() {
+    name=$1
+    status=$2
+    summary=$3
+    details=$4
+
+    case "$status" in
+        PASS) PASS_COUNT=$((PASS_COUNT + 1)) ;;
+        WARN) WARN_COUNT=$((WARN_COUNT + 1)) ;;
+        FAIL) FAIL_COUNT=$((FAIL_COUNT + 1)) ;;
+    esac
+
+    if [ "$JSON_OUT" -eq 1 ]; then
+        j_name=$(json_escape "$name")
+        j_status=$(json_escape "$status")
+        j_summary=$(json_escape "$summary")
+        j_details=$(json_escape "$details")
+        item=$(printf '{"name":"%s","status":"%s","summary":"%s","details":"%s"}' \
+            "$j_name" "$j_status" "$j_summary" "$j_details")
+        if [ -z "$JSON_ITEMS" ]; then
+            JSON_ITEMS="$item"
+        else
+            JSON_ITEMS="${JSON_ITEMS},${item}"
+        fi
+    else
+        printf '[%-4s] %-16s %s\n' "$status" "$name" "$summary"
+        if [ -n "$details" ]; then
+            printf '       %s\n' "$details"
+        fi
+    fi
+}
+
+validate_cpulist() {
+    awk -v list="$1" 'BEGIN {
+        if (list == "") exit 1
+        n = split(list, parts, ",")
+        for (i = 1; i <= n; i++) {
+            p = parts[i]
+            if (p ~ /^[0-9]+$/) continue
+            if (p ~ /^[0-9]+-[0-9]+$/) {
+                split(p, r, "-")
+                if (int(r[1]) <= int(r[2])) continue
+            }
+            exit 1
+        }
+        exit 0
+    }'
+}
+
+cpulist_is_subset() {
+    awk -v sub_list="$1" -v sup_list="$2" '
+    function expand(list, arr,    n, i, p, r, s, e, c, parts) {
+        if (list == "") return 0
+        n = split(list, parts, ",")
+        for (i = 1; i <= n; i++) {
+            p = parts[i]
+            if (p ~ /^[0-9]+$/) {
+                arr[int(p)] = 1
+            } else if (p ~ /^[0-9]+-[0-9]+$/) {
+                split(p, r, "-")
+                s = int(r[1]); e = int(r[2])
+                if (s > e) return 0
+                for (c = s; c <= e; c++) arr[c] = 1
+            } else {
+                return 0
+            }
+        }
+        return 1
+    }
+    BEGIN {
+        if (!expand(sub_list, a)) exit 1
+        if (!expand(sup_list, b)) exit 1
+        for (c in a) {
+            if (!(c in b)) exit 1
+        }
+        exit 0
+    }'
+}
+
+cpulists_overlap() {
+    awk -v list_a="$1" -v list_b="$2" '
+    function expand(list, arr,    n, i, p, r, s, e, c, parts) {
+        if (list == "") return 0
+        n = split(list, parts, ",")
+        for (i = 1; i <= n; i++) {
+            p = parts[i]
+            if (p ~ /^[0-9]+$/) {
+                arr[int(p)] = 1
+            } else if (p ~ /^[0-9]+-[0-9]+$/) {
+                split(p, r, "-")
+                s = int(r[1]); e = int(r[2])
+                if (s > e) return 0
+                for (c = s; c <= e; c++) arr[c] = 1
+            } else {
+                return 0
+            }
+        }
+        return 1
+    }
+    BEGIN {
+        if (!expand(list_a, a)) exit 2
+        if (!expand(list_b, b)) exit 2
+        for (c in a) {
+            if (c in b) exit 0
+        }
+        exit 1
+    }'
+}
+
+cpulist_count() {
+    awk -v list="$1" 'BEGIN {
+        if (list == "") { print 0; exit 0 }
+        n = split(list, parts, ",")
+        for (i = 1; i <= n; i++) {
+            p = parts[i]
+            if (p ~ /^[0-9]+$/) {
+                seen[int(p)] = 1
+            } else if (p ~ /^[0-9]+-[0-9]+$/) {
+                split(p, r, "-")
+                for (c = int(r[1]); c <= int(r[2]); c++) seen[c] = 1
+            }
+        }
+        cnt = 0
+        for (c in seen) cnt++
+        print cnt
+    }'
+}
+
+expand_cpulist() {
+    awk -v list="$1" 'BEGIN {
+        n = split(list, parts, ",")
+        for (i = 1; i <= n; i++) {
+            p = parts[i]
+            if (index(p, "-") > 0) {
+                split(p, r, "-")
+                for (c = int(r[1]); c <= int(r[2]); c++) print c
+            } else {
+                print int(p)
+            }
+        }
+    }'
+}
+
+has_dt_compat() {
+    compat_file="$SYS/firmware/devicetree/base/compatible"
+    [ -r "$compat_file" ] || return 1
+    tr '\000' '\n' < "$compat_file" 2>/dev/null | grep -Fxq "$1"
+}
+
+check_topology() {
+    arch=${SGL_MISSION_ARCH:-$(uname -m)}
+    dt_cpus_dir="$SYS/firmware/devicetree/base/cpus"
+    sys_cpu="$SYS/devices/system/cpu"
+    dmi_product="$SYS/class/dmi/id/product_name"
+
+    os_rel="$OS_RELEASE"
+    if [ -z "$os_rel" ]; then
+        if [ -r /usr/lib/os-release ]; then
+            os_rel=/usr/lib/os-release
+        elif [ -r /etc/os-release ]; then
+            os_rel=/etc/os-release
+        fi
+    fi
+
+    errs=""
+    warns=""
+
+    if [ "$arch" != "aarch64" ]; then
+        errs="${errs:+$errs; }arch=$arch (expected aarch64)"
+    fi
+
+    if [ -n "$os_rel" ] && [ -r "$os_rel" ]; then
+        if ! grep -qx 'ID=sgl' "$os_rel" 2>/dev/null; then
+            warns="${warns:+$warns; }os-release ID is not sgl"
+        fi
+    else
+        warns="${warns:+$warns; }os-release unavailable"
+    fi
+
+    compat_ok=1
+    if ! has_dt_compat "lenovo,yoga-slim7x-gen11" || ! has_dt_compat "qcom,mahua"; then
+        compat_ok=0
+        errs="${errs:+$errs; }DT compatible missing lenovo,yoga-slim7x-gen11/qcom,mahua"
+    fi
+
+    if [ -r "$dmi_product" ]; then
+        prod=$(read_trimmed "$dmi_product")
+        if [ "$prod" != "83QR" ]; then
+            errs="${errs:+$errs; }SMBIOS product_name=$prod (expected 83QR)"
+        fi
+    else
+        warns="${warns:+$warns; }SMBIOS product_name unreadable"
+    fi
+
+    dt_cpu_count=0
+    c0_nodes=0
+    c1_nodes=0
+    c2_nodes=0
+    if [ -d "$dt_cpus_dir" ]; then
+        for node in "$dt_cpus_dir"/cpu@*; do
+            [ -e "$node" ] || continue
+            dt_cpu_count=$((dt_cpu_count + 1))
+            base=${node##*/}
+            case "$base" in
+                cpu@[0-5]00|cpu@0) c0_nodes=$((c0_nodes + 1)) ;;
+                cpu@10[0-5]00) c1_nodes=$((c1_nodes + 1)) ;;
+                cpu@20*) c2_nodes=$((c2_nodes + 1)) ;;
+            esac
+        done
+    fi
+    if [ "$dt_cpu_count" -ne 12 ] || [ "$c0_nodes" -ne 6 ] || [ "$c1_nodes" -ne 6 ] || [ "$c2_nodes" -ne 0 ]; then
+        errs="${errs:+$errs; }DT cpus total=$dt_cpu_count (c0=$c0_nodes c1=$c1_nodes c2=$c2_nodes, expected 12=6+6+0)"
+    fi
+
+    possible=$(read_trimmed "$sys_cpu/possible")
+    online=$(read_trimmed "$sys_cpu/online")
+    online_cnt=$(cpulist_count "$online")
+    if [ "$possible" != "0-11" ]; then
+        errs="${errs:+$errs; }cpu/possible=${possible:-missing} (expected 0-11)"
+    fi
+    if [ "$online_cnt" -ne 12 ] || ! cpulist_is_subset "0-11" "$online"; then
+        errs="${errs:+$errs; }cpu/online=${online:-missing} ($online_cnt/12 online)"
+    fi
+
+    gpio_res="$SYS/firmware/devicetree/base/soc@0/pinctrl@f100000/gpio-reserved-ranges"
+    gpio_note="tlmm-gpio65=not-present"
+    if [ -r "$gpio_res" ] && command -v od >/dev/null 2>&1; then
+        # Big-endian u32 (start, length) tuples; EC reset pin 65 len 1 -> 00 00 00 41 00 00 00 01
+        if od -An -tx1 -v "$gpio_res" 2>/dev/null | tr -s ' \n' ' ' | awk '
+            {
+                for (i = 1; i + 7 <= NF; i += 8) {
+                    if ($i == "00" && $(i+1) == "00" && $(i+2) == "00" && $(i+3) == "41" &&
+                        $(i+4) == "00" && $(i+5) == "00" && $(i+6) == "00" && $(i+7) == "01") {
+                        found = 1; exit 0
+                    }
+                }
+                exit 1
+            }'; then
+            gpio_note="tlmm-gpio65=reserved"
+        else
+            errs="${errs:+$errs; }TLMM GPIO 65 EC reset reservation missing"
+            gpio_note="tlmm-gpio65=MISSING"
+        fi
+    elif [ -d "$SYS/firmware/devicetree/base/soc@0/pinctrl@f100000" ] || [ -d "$dt_cpus_dir" ]; then
+        errs="${errs:+$errs; }TLMM gpio-reserved-ranges missing (GPIO 65 EC reset unverified)"
+        gpio_note="tlmm-gpio65=MISSING"
+    fi
+
+    details="arch=$arch dt_cpus=$dt_cpu_count(c0=$c0_nodes,c1=$c1_nodes) online=$online $gpio_note"
+    if [ -n "$errs" ]; then
+        record_check "mahua-topology" "FAIL" "$errs" "$details${warns:+; warn: $warns}"
+    elif [ -n "$warns" ]; then
+        record_check "mahua-topology" "WARN" "$warns" "$details"
+    else
+        record_check "mahua-topology" "PASS" "Yoga 83QR Mahua 2x6 (12/12 CPUs online, Cluster 0+1)" "$details"
+    fi
+}
+
+check_clock_sync() {
+    clk_file="$SYS/devices/system/clocksource/clocksource0/current_clocksource"
+    clk_src=$(read_trimmed "$clk_file")
+    epoch=${SGL_MISSION_EPOCH:-$(date +%s 2>/dev/null || echo 0)}
+    case "$epoch" in
+        ''|*[!0-9]*) epoch=0 ;;
+    esac
+
+    rtc_count=0
+    rtc_info=""
+    if [ -d "$SYS/class/rtc" ]; then
+        for r in "$SYS/class/rtc"/rtc*; do
+            [ -e "$r" ] || continue
+            rtc_count=$((rtc_count + 1))
+            r_name=$(read_trimmed "$r/name")
+            r_date=$(read_trimmed "$r/date")
+            r_time=$(read_trimmed "$r/time")
+            rtc_info="${r##*/}(${r_name:-unknown} ${r_date:-?}T${r_time:-?})"
+            break
+        done
+    fi
+
+    ntp_state="unknown"
+    if [ -e "$RUN/systemd/timesync/synchronized" ]; then
+        ntp_state="synchronized(timesyncd)"
+    elif [ -z "${SGL_MISSION_SKIP_HOST_CMDS:-}" ] && command -v timedatectl >/dev/null 2>&1; then
+        td=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
+        case "$td" in
+            yes) ntp_state="synchronized(timedatectl)" ;;
+            no) ntp_state="unsynchronized(timedatectl)" ;;
+        esac
+    elif [ -z "${SGL_MISSION_SKIP_HOST_CMDS:-}" ] && command -v chronyc >/dev/null 2>&1; then
+        if chronyc tracking 2>/dev/null | grep -Eq 'Leap status[[:space:]]*:[[:space:]]*Normal'; then
+            ntp_state="synchronized(chronyc)"
+        else
+            ntp_state="unsynchronized(chronyc)"
+        fi
+    fi
+
+    errs=""
+    warns=""
+    if [ "$rtc_count" -eq 0 ]; then
+        errs="${errs:+$errs; }no RTC device under $SYS/class/rtc"
+    fi
+    if [ "$epoch" -lt 1700000000 ]; then
+        errs="${errs:+$errs; }system clock epoch=$epoch looks unsynchronized (< 2023-11)"
+    fi
+    if [ -n "$clk_src" ] && [ "$clk_src" != "arch_sys_counter" ]; then
+        warns="${warns:+$warns; }clocksource=$clk_src (expected arch_sys_counter)"
+    fi
+    case "$ntp_state" in
+        synchronized*) ;;
+        *) warns="${warns:+$warns; }NTP/PTP sync not confirmed ($ntp_state)" ;;
+    esac
+
+    details="clocksource=${clk_src:-unknown} rtc=${rtc_info:-none} epoch=$epoch sync=$ntp_state"
+    if [ -n "$errs" ]; then
+        record_check "clock-sync" "FAIL" "$errs" "$details${warns:+; warn: $warns}"
+    elif [ -n "$warns" ]; then
+        record_check "clock-sync" "WARN" "$warns" "$details"
+    else
+        record_check "clock-sync" "PASS" "RTC present, wall clock valid, $ntp_state" "$details"
+    fi
+}
+
+check_luks_root() {
+    mountinfo="$PROC/self/mountinfo"
+    if [ ! -r "$mountinfo" ]; then
+        record_check "luks-root" "FAIL" "cannot read $mountinfo" ""
+        return
+    fi
+
+    root_dev=""
+    root_opts=""
+    root_fstype=""
+    root_source=""
+    while read -r id parent dev subtree target opts rest; do
+        [ "$target" = "/" ] || continue
+        [ "$subtree" = "/" ] || continue
+        root_dev=$dev
+        root_opts=$opts
+        root_fstype=""
+        root_source=""
+        rest_padded=" $rest"
+        case "$rest_padded" in
+            *" - "*)
+                after_sep=${rest_padded#* - }
+                set -- $after_sep
+                root_fstype=${1:-}
+                root_source=${2:-}
+                ;;
+        esac
+    done < "$mountinfo"
+
+    if [ -z "$root_dev" ]; then
+        record_check "luks-root" "FAIL" "root mount / not found in mountinfo" ""
+        return
+    fi
+
+    dm_node=""
+    for d in "$SYS/block"/dm-* "$SYS/class/block"/dm-*; do
+        [ -d "$d" ] || continue
+        [ -r "$d/dev" ] || continue
+        if [ "$(read_trimmed "$d/dev")" = "$root_dev" ]; then
+            dm_node=$d
+            break
+        fi
+    done
+
+    if [ -z "$dm_node" ]; then
+        record_check "luks-root" "FAIL" "root (dev=$root_dev fs=$root_fstype) is not on dm-crypt/LUKS" "source=${root_source:-unknown} opts=$root_opts"
+        return
+    fi
+
+    dm_name=$(read_trimmed "$dm_node/dm/name")
+    dm_uuid=$(read_trimmed "$dm_node/dm/uuid")
+    dm_susp=$(read_trimmed "$dm_node/dm/suspended")
+    dm_ro=$(read_trimmed "$dm_node/ro")
+
+    slaves=""
+    partnames=""
+    for s in "$dm_node/slaves"/*; do
+        [ -e "$s" ] || continue
+        sname=${s##*/}
+        slaves="${slaves:+$slaves,}$sname"
+        if [ -r "$s/uevent" ]; then
+            pn=$(sed -n 's/^PARTNAME=//p' "$s/uevent" 2>/dev/null | head -n 1 || true)
+            [ -n "$pn" ] && partnames="${partnames:+$partnames,}$pn"
+        fi
+    done
+
+    errs=""
+    warns=""
+    case "$dm_uuid" in
+        CRYPT-LUKS2-*) luks_ver="LUKS2" ;;
+        CRYPT-LUKS1-*) luks_ver="LUKS1"; warns="${warns:+$warns; }legacy LUKS1 mapping (expected LUKS2)" ;;
+        *) luks_ver="non-LUKS"; errs="${errs:+$errs; }dm uuid=${dm_uuid:-empty} is not CRYPT-LUKS2" ;;
+    esac
+
+    if [ "$dm_susp" = "1" ]; then
+        errs="${errs:+$errs; }device-mapper target ${dm_name:-?} is suspended"
+    fi
+    if [ "$root_fstype" != "ext4" ]; then
+        warns="${warns:+$warns; }root fstype=$root_fstype (expected ext4)"
+    fi
+    if [ -n "$dm_name" ] && [ "$dm_name" != "sglroot" ]; then
+        warns="${warns:+$warns; }dm name=$dm_name (standard SGL name is sglroot)"
+    fi
+    if [ "$dm_ro" = "1" ]; then
+        warns="${warns:+$warns; }dm device is read-only"
+    fi
+
+    details="dm=${dm_name:-unknown} dev=$root_dev type=$luks_ver fs=$root_fstype slaves=${slaves:-none}${partnames:+($partnames)}"
+    if [ -n "$errs" ]; then
+        record_check "luks-root" "FAIL" "$errs" "$details${warns:+; warn: $warns}"
+    elif [ -n "$warns" ]; then
+        record_check "luks-root" "WARN" "$warns" "$details"
+    else
+        record_check "luks-root" "PASS" "$luks_ver encrypted root active ($dm_name)" "$details"
+    fi
+}
+
+check_thermal_margins() {
+    th_dir="$SYS/class/thermal"
+    if [ ! -d "$th_dir" ]; then
+        record_check "thermal-margins" "FAIL" "thermal sysfs missing ($th_dir)" ""
+        return
+    fi
+
+    zones=0
+    crit_trips=0
+    max_temp_mc=-999999
+    max_temp_zone=""
+    max_crit_mc=0
+    min_margin_mc=9999999
+    min_margin_zone=""
+    errs=""
+    warns=""
+
+    for z in "$th_dir"/thermal_zone*; do
+        [ -d "$z" ] || continue
+        zones=$((zones + 1))
+        zname=$(read_trimmed "$z/type")
+        [ -n "$zname" ] || zname=${z##*/}
+        ztemp=$(read_trimmed "$z/temp")
+        case "$ztemp" in
+            ''|-) continue ;;
+            -*) case "${ztemp#-}" in *[!0-9]*) continue ;; esac ;;
+            *[!0-9]*) continue ;;
+        esac
+
+        if [ "$ztemp" -gt "$max_temp_mc" ]; then
+            max_temp_mc=$ztemp
+            max_temp_zone=$zname
+        fi
+
+        zone_crit=""
+        zone_hot=""
+        for tp in "$z"/trip_point_*_type; do
+            [ -r "$tp" ] || continue
+            ttype=$(read_trimmed "$tp")
+            tfile=${tp%_type}_temp
+            ttemp=$(read_trimmed "$tfile")
+            case "$ttemp" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            if [ "$ttype" = "critical" ]; then
+                crit_trips=$((crit_trips + 1))
+                if [ "$ttemp" -gt "$max_crit_mc" ]; then
+                    max_crit_mc=$ttemp
+                fi
+                if [ "$ttemp" -gt 115000 ]; then
+                    errs="${errs:+$errs; }$zname critical trip ${ttemp}mC exceeds 115000mC ceiling"
+                elif [ "$ttemp" -lt 75000 ]; then
+                    warns="${warns:+$warns; }$zname critical trip ${ttemp}mC unexpectedly low"
+                fi
+                if [ -z "$zone_crit" ] || [ "$ttemp" -lt "$zone_crit" ]; then
+                    zone_crit=$ttemp
+                fi
+            elif [ "$ttype" = "hot" ]; then
+                if [ -z "$zone_hot" ] || [ "$ttemp" -lt "$zone_hot" ]; then
+                    zone_hot=$ttemp
+                fi
+            fi
+        done
+
+        if [ -n "$zone_crit" ]; then
+            margin=$((zone_crit - ztemp))
+            if [ "$margin" -lt "$min_margin_mc" ]; then
+                min_margin_mc=$margin
+                min_margin_zone="$zname(${ztemp}/${zone_crit}mC)"
+            fi
+            if [ "$margin" -le 10000 ]; then
+                errs="${errs:+$errs; }$zname within 10C of critical (${ztemp}mC vs ${zone_crit}mC)"
+            elif [ "$margin" -lt 20000 ]; then
+                warns="${warns:+$warns; }$zname margin <20C (${ztemp}mC vs ${zone_crit}mC)"
+            fi
+        fi
+        if [ -n "$zone_hot" ] && [ "$ztemp" -ge "$zone_hot" ]; then
+            errs="${errs:+$errs; }$zname at/above hot trip (${ztemp}mC >= ${zone_hot}mC)"
+        fi
+    done
+
+    if [ "$zones" -eq 0 ]; then
+        record_check "thermal-margins" "FAIL" "no thermal_zone* registered (QCOM_TSENS missing?)" ""
+        return
+    fi
+
+    if [ "$crit_trips" -eq 0 ]; then
+        warns="${warns:+$warns; }no critical trip points exposed"
+    fi
+
+    max_c=$(awk -v m="$max_temp_mc" 'BEGIN { printf "%.1f", m / 1000.0 }')
+    margin_str="n/a"
+    if [ "$min_margin_mc" -lt 9999999 ]; then
+        margin_str=$(awk -v m="$min_margin_mc" 'BEGIN { printf "%.1fC", m / 1000.0 }')
+    fi
+    details="zones=$zones hottest=${max_temp_zone:-?}:${max_c}C min_crit_margin=$margin_str(${min_margin_zone:-none}) max_crit_trip=${max_crit_mc}mC"
+
+    if [ -n "$errs" ]; then
+        record_check "thermal-margins" "FAIL" "$errs" "$details${warns:+; warn: $warns}"
+    elif [ -n "$warns" ]; then
+        record_check "thermal-margins" "WARN" "$warns" "$details"
+    else
+        record_check "thermal-margins" "PASS" "$zones zones healthy (hottest ${max_c}C, margin $margin_str, crit <= 115C)" "$details"
+    fi
+}
+
+check_power_supply() {
+    ps_dir="$SYS/class/power_supply"
+    if [ ! -d "$ps_dir" ]; then
+        record_check "power-supply" "WARN" "power_supply sysfs unavailable ($ps_dir)" ""
+        return
+    fi
+
+    ac_online=0
+    ac_list=""
+    bat_count=0
+    bat_cap=""
+    bat_status=""
+    bat_info=""
+    total_ps=0
+
+    for ps in "$ps_dir"/*; do
+        [ -d "$ps" ] || continue
+        total_ps=$((total_ps + 1))
+        pname=${ps##*/}
+        ptype=$(read_trimmed "$ps/type")
+        case "$ptype" in
+            Mains|USB|USB_PD|USB_PD_DRP|USB_DCP|USB_CDP|USB_ACA)
+                on=$(read_trimmed "$ps/online")
+                ac_list="${ac_list:+$ac_list,}$pname(${ptype}:online=${on:-?})"
+                if [ "$on" = "1" ]; then
+                    ac_online=1
+                fi
+                ;;
+            Battery)
+                bat_count=$((bat_count + 1))
+                b_stat=$(read_trimmed "$ps/status")
+                b_cap=$(read_trimmed "$ps/capacity")
+                b_uv=$(read_trimmed "$ps/voltage_now")
+                bat_info="${bat_info:+$bat_info,}$pname(${b_stat:-?}:${b_cap:-?}%)"
+                if [ -z "$bat_cap" ] && [ -n "$b_cap" ]; then
+                    bat_cap=$b_cap
+                    bat_status=$b_stat
+                fi
+                ;;
+        esac
+    done
+
+    if [ "$total_ps" -eq 0 ]; then
+        record_check "power-supply" "WARN" "no power_supply entries in sysfs" ""
+        return
+    fi
+
+    errs=""
+    warns=""
+    if [ "$ac_online" -eq 1 ]; then
+        if [ -n "$bat_cap" ]; then
+            case "$bat_cap" in
+                *[!0-9]*) ;;
+                *)
+                    if [ "$bat_cap" -lt 5 ]; then
+                        warns="${warns:+$warns; }battery critically low (${bat_cap}%) even on AC"
+                    fi
+                    ;;
+            esac
+        fi
+    else
+        if [ "$bat_count" -eq 0 ]; then
+            warns="${warns:+$warns; }AC offline and no battery reported"
+        else
+            case "$bat_cap" in
+                ''|*[!0-9]*) warns="${warns:+$warns; }AC offline and battery capacity unreadable" ;;
+                *)
+                    if [ "$bat_cap" -lt 10 ]; then
+                        errs="${errs:+$errs; }AC offline and battery critical (${bat_cap}% < 10%)"
+                    elif [ "$bat_cap" -lt 25 ]; then
+                        warns="${warns:+$warns; }AC offline and battery low (${bat_cap}% < 25%)"
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+
+    details="ac_online=$ac_online supplies=${ac_list:-none} batteries=${bat_info:-none}"
+    if [ -n "$errs" ]; then
+        record_check "power-supply" "FAIL" "$errs" "$details"
+    elif [ -n "$warns" ]; then
+        record_check "power-supply" "WARN" "$warns" "$details"
+    elif [ "$ac_online" -eq 1 ]; then
+        record_check "power-supply" "PASS" "AC/USB-PD online${bat_cap:+, battery ${bat_cap}% (${bat_status:-?})}" "$details"
+    else
+        record_check "power-supply" "PASS" "On battery ${bat_cap}% (${bat_status:-?})" "$details"
+    fi
+}
+
+check_watchdog() {
+    wdt_dir="$SYS/class/watchdog"
+    dt_wdt_status=$(read_trimmed "$SYS/firmware/devicetree/base/soc@0/watchdog@17600000/status")
+
+    wdt_count=0
+    active_count=0
+    boot_warn=""
+    wdt_details=""
+
+    if [ -d "$wdt_dir" ]; then
+        for w in "$wdt_dir"/watchdog*; do
+            [ -d "$w" ] || continue
+            wdt_count=$((wdt_count + 1))
+            wname=${w##*/}
+            ident=$(read_trimmed "$w/identity")
+            state=$(read_trimmed "$w/state")
+            timeout=$(read_trimmed "$w/timeout")
+            timeleft=$(read_trimmed "$w/timeleft")
+            bootst=$(read_trimmed "$w/bootstatus")
+            [ "$state" = "active" ] && active_count=$((active_count + 1))
+            case "$bootst" in
+                ''|0) ;;
+                *) boot_warn="${boot_warn:+$boot_warn; }$wname bootstatus=$bootst (prior reset)" ;;
+            esac
+            wdt_details="${wdt_details:+$wdt_details; }$wname(${ident:-?}:state=${state:-?},timeout=${timeout:-?}s,left=${timeleft:-?}s)"
+        done
+    fi
+
+    dev_node="missing"
+    if [ -c "$DEV/watchdog0" ]; then
+        dev_node="$DEV/watchdog0"
+    elif [ -c "$DEV/watchdog" ]; then
+        dev_node="$DEV/watchdog"
+    fi
+
+    details="dt_status=${dt_wdt_status:-unknown} dev=$dev_node ${wdt_details:-none}"
+    if [ "$wdt_count" -eq 0 ]; then
+        record_check "wdt-status" "FAIL" "no watchdog device registered in $wdt_dir" "$details"
+    elif [ -n "$boot_warn" ]; then
+        record_check "wdt-status" "WARN" "$boot_warn" "$details"
+    elif [ "$active_count" -eq 0 ]; then
+        record_check "wdt-status" "WARN" "WDT present ($wdt_count) but inactive (arm via systemd RuntimeWatchdogSec)" "$details"
+    else
+        record_check "wdt-status" "PASS" "$active_count/$wdt_count hardware watchdog active" "$details"
+    fi
+}
+
+check_rt_isolation() {
+    sys_cpu="$SYS/devices/system/cpu"
+    cmdline=$(read_trimmed "$PROC/cmdline")
+    dt_profile=$(read_trimmed "$SYS/firmware/devicetree/base/chosen/sgl,mission-profile")
+    dt_hk=$(read_trimmed "$SYS/firmware/devicetree/base/chosen/sgl,housekeeping-cpus")
+    dt_rt=$(read_trimmed "$SYS/firmware/devicetree/base/chosen/sgl,realtime-cpus")
+
+    rt_required=0
+    case "$PROFILE" in
+        spaceros-rt) rt_required=1 ;;
+        hw-full) rt_required=0 ;;
+        auto)
+            if [ "$dt_profile" = "spaceros-rt" ]; then
+                rt_required=1
+            else
+                case " $cmdline " in
+                    *" isolcpus="*|*" nohz_full="*) rt_required=1 ;;
+                esac
+            fi
+            ;;
+    esac
+
+    isolated=$(read_trimmed "$sys_cpu/isolated")
+    nohz_full=$(read_trimmed "$sys_cpu/nohz_full")
+    def_aff=$(read_trimmed "$PROC/irq/default_smp_affinity")
+
+    # Inspect Cluster 1 (RT) cpufreq governors and IRQ confinement
+    rt_govs=""
+    non_perf=0
+    for c in $(expand_cpulist "$RT_CPUS"); do
+        gov=$(read_trimmed "$sys_cpu/cpu$c/cpufreq/scaling_governor")
+        if [ -n "$gov" ]; then
+            rt_govs="${rt_govs:+$rt_govs,}cpu$c:$gov"
+            [ "$gov" != "performance" ] && non_perf=$((non_perf + 1))
+        fi
+    done
+
+    total_irq=0
+    hk_irq=0
+    rt_overlap_irq=0
+    if [ -d "$PROC/irq" ]; then
+        for d in "$PROC/irq"/[0-9]*; do
+            [ -d "$d" ] || continue
+            aff_file="$d/smp_affinity_list"
+            [ -r "$aff_file" ] || continue
+            cur=$(read_trimmed "$aff_file")
+            [ -n "$cur" ] || continue
+            total_irq=$((total_irq + 1))
+            if cpulist_is_subset "$cur" "$HK_CPUS"; then
+                hk_irq=$((hk_irq + 1))
+            else
+                rt_overlap_irq=$((rt_overlap_irq + 1))
+            fi
+        done
+    fi
+
+    # Check deep idle states disabled by spaceros-rt overlay if DT exposes them.
+    # In Devicetree, an existing node without a status property defaults to "okay".
+    cl5_dir="$SYS/firmware/devicetree/base/cpus/domain-idle-states/cluster-sleep-0"
+    ss3_dir="$SYS/firmware/devicetree/base/cpus/domain-idle-states/domain-sleep-0"
+    cl5_st=$(read_trimmed "$cl5_dir/status")
+    ss3_st=$(read_trimmed "$ss3_dir/status")
+    [ -d "$cl5_dir" ] && [ -z "$cl5_st" ] && cl5_st="okay(implicit)"
+    [ -d "$ss3_dir" ] && [ -z "$ss3_st" ] && ss3_st="okay(implicit)"
+
+    # Check POSIX mqueue and optional /proc/config.gz
+    mqueue_ok=0
+    if [ -r "$PROC/sys/fs/mqueue/msg_max" ] || [ -d "$DEV/mqueue" ]; then
+        mqueue_ok=1
+    fi
+
+    ikcfg_note="config.gz=unavailable"
+    ikcfg_err=""
+    if [ -r "$PROC/config.gz" ] && command -v gzip >/dev/null 2>&1; then
+        cfg_txt=$(gzip -dc "$PROC/config.gz" 2>/dev/null || true)
+        if [ -n "$cfg_txt" ]; then
+            ikcfg_note="config.gz=checked"
+            if printf '%s\n' "$cfg_txt" | grep -qx 'CONFIG_MODULES=y'; then
+                ikcfg_err="${ikcfg_err:+$ikcfg_err; }CONFIG_MODULES=y violates monolithic policy"
+            fi
+            if [ "$rt_required" -eq 1 ]; then
+                for sym in CONFIG_CPU_ISOLATION=y CONFIG_NO_HZ_FULL=y CONFIG_RCU_NOCB_CPU=y CONFIG_HIGH_RES_TIMERS=y CONFIG_POSIX_MQUEUE=y; do
+                    if ! printf '%s\n' "$cfg_txt" | grep -qx "$sym"; then
+                        ikcfg_err="${ikcfg_err:+$ikcfg_err; }missing $sym"
+                    fi
+                done
+            fi
+        fi
+    fi
+
+    errs=""
+    warns=""
+
+    if [ -n "$ikcfg_err" ]; then
+        errs="${errs:+$errs; }$ikcfg_err"
+    fi
+
+    if [ "$rt_required" -eq 0 ]; then
+        details="mode=hw-full(non-RT) isolated=${isolated:-none} nohz_full=${nohz_full:-none} irqs=$hk_irq/$total_irq(hk) mqueue=$mqueue_ok $ikcfg_note"
+        if [ -n "$errs" ]; then
+            record_check "rt-isolation" "FAIL" "$errs" "$details"
+        else
+            record_check "rt-isolation" "PASS" "non-RT workstation mode (Cluster 1 isolation inactive)" "$details"
+        fi
+        return
+    fi
+
+    if [ -z "$isolated" ] || ! cpulist_is_subset "$RT_CPUS" "$isolated"; then
+        errs="${errs:+$errs; }RT CPUs ($RT_CPUS) not isolated (sysfs isolated=${isolated:-none})"
+    fi
+    if [ -z "$nohz_full" ] || ! cpulist_is_subset "$RT_CPUS" "$nohz_full"; then
+        errs="${errs:+$errs; }RT CPUs ($RT_CPUS) not in nohz_full (sysfs nohz_full=${nohz_full:-none})"
+    fi
+    has_rcu_nocbs=0
+    has_irqaff=0
+    has_preempt_full=0
+    has_threadirqs=0
+    for tok in $cmdline; do
+        case "$tok" in
+            rcu_nocbs=*)
+                has_rcu_nocbs=1
+                rcu_val=${tok#rcu_nocbs=}
+                if [ "$rcu_val" != "all" ]; then
+                    if ! validate_cpulist "$rcu_val" || ! cpulist_is_subset "$RT_CPUS" "$rcu_val"; then
+                        errs="${errs:+$errs; }rcu_nocbs=$rcu_val does not cover RT CPUs ($RT_CPUS)"
+                    fi
+                fi
+                ;;
+            irqaffinity=*)
+                has_irqaff=1
+                irqaff_val=${tok#irqaffinity=}
+                if ! validate_cpulist "$irqaff_val" || ! cpulist_is_subset "$irqaff_val" "$HK_CPUS"; then
+                    warns="${warns:+$warns; }irqaffinity=$irqaff_val extends outside HK CPUs ($HK_CPUS)"
+                fi
+                ;;
+            preempt=full) has_preempt_full=1 ;;
+            threadirqs) has_threadirqs=1 ;;
+        esac
+    done
+    if [ "$has_rcu_nocbs" -eq 0 ]; then
+        errs="${errs:+$errs; }rcu_nocbs= missing from kernel cmdline"
+    fi
+    if [ "$has_irqaff" -eq 0 ]; then
+        warns="${warns:+$warns; }irqaffinity= missing from kernel cmdline"
+    fi
+    if [ "$has_preempt_full" -eq 0 ]; then
+        warns="${warns:+$warns; }preempt=full not set in kernel cmdline"
+    fi
+    if [ "$has_threadirqs" -eq 0 ]; then
+        warns="${warns:+$warns; }threadirqs not set in kernel cmdline"
+    fi
+    if [ "$mqueue_ok" -eq 0 ]; then
+        warns="${warns:+$warns; }POSIX message queues unavailable"
+    fi
+    if [ "$non_perf" -gt 0 ]; then
+        warns="${warns:+$warns; }Cluster 1 cpufreq governor not performance ($rt_govs)"
+    fi
+    if { [ -d "$cl5_dir" ] && [ "$cl5_st" != "disabled" ]; } || \
+       { [ -d "$ss3_dir" ] && [ "$ss3_st" != "disabled" ]; }; then
+        warns="${warns:+$warns; }deep idle states active (cluster-sleep-0=${cl5_st:-?} domain-sleep-0=${ss3_st:-?})"
+    fi
+    if [ "$total_irq" -gt 0 ] && [ "$hk_irq" -eq 0 ]; then
+        warns="${warns:+$warns; }no IRQs confined to housekeeping $HK_CPUS (run sgl-rt-partition --steer-irqs)"
+    fi
+
+    details="mode=spaceros-rt dt_profile=${dt_profile:-none} isolated=${isolated:-none} nohz_full=${nohz_full:-none} irqs_hk=$hk_irq/$total_irq def_aff=${def_aff:-?} mqueue=$mqueue_ok $ikcfg_note"
+    if [ -n "$errs" ]; then
+        record_check "rt-isolation" "FAIL" "$errs" "$details${warns:+; warn: $warns}"
+    elif [ -n "$warns" ]; then
+        record_check "rt-isolation" "WARN" "$warns" "$details"
+    else
+        record_check "rt-isolation" "PASS" "Cluster 1 ($RT_CPUS) isolated, nohz_full/rcu_nocbs active, HK IRQs $hk_irq/$total_irq" "$details"
+    fi
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --profile)
+            [ "$#" -ge 2 ] || die "--profile requires auto, hw-full, or spaceros-rt"
+            PROFILE=$2
+            shift 2
+            ;;
+        --rt)
+            PROFILE=spaceros-rt
+            shift
+            ;;
+        --hk-cpus)
+            [ "$#" -ge 2 ] || die "--hk-cpus requires a CPU list"
+            HK_CPUS=$2
+            shift 2
+            ;;
+        --rt-cpus)
+            [ "$#" -ge 2 ] || die "--rt-cpus requires a CPU list"
+            RT_CPUS=$2
+            shift 2
+            ;;
+        --strict)
+            STRICT=1
+            shift
+            ;;
+        --json)
+            JSON_OUT=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            die "unknown option: $1"
+            ;;
+    esac
+done
+
+case "$PROFILE" in
+    auto|hw-full|spaceros-rt) ;;
+    *) die "unsupported --profile: $PROFILE (expected auto, hw-full, or spaceros-rt)" ;;
+esac
+
+validate_cpulist "$HK_CPUS" || die "invalid --hk-cpus list: $HK_CPUS"
+validate_cpulist "$RT_CPUS" || die "invalid --rt-cpus list: $RT_CPUS"
+if cpulists_overlap "$HK_CPUS" "$RT_CPUS"; then
+    die "--hk-cpus ($HK_CPUS) and --rt-cpus ($RT_CPUS) must not overlap"
+fi
+
+if [ "$JSON_OUT" -eq 0 ]; then
+    printf 'SGL-83QR Mission Readiness Check (profile=%s hk=%s rt=%s)\n' \
+        "$PROFILE" "$HK_CPUS" "$RT_CPUS"
+fi
+
+check_topology
+check_clock_sync
+check_luks_root
+check_thermal_margins
+check_power_supply
+check_watchdog
+check_rt_isolation
+
+overall="PASS"
+exit_code=0
+if [ "$FAIL_COUNT" -gt 0 ]; then
+    overall="FAIL"
+    exit_code=1
+elif [ "$WARN_COUNT" -gt 0 ] && [ "$STRICT" -eq 1 ]; then
+    overall="FAIL"
+    exit_code=1
+elif [ "$WARN_COUNT" -gt 0 ]; then
+    overall="WARN"
+fi
+
+if [ "$JSON_OUT" -eq 1 ]; then
+    printf '{"tool":"sgl-mission-check","profile":"%s","hk_cpus":"%s","rt_cpus":"%s","overall":"%s","counts":{"pass":%d,"warn":%d,"fail":%d},"checks":[%s]}\n' \
+        "$(json_escape "$PROFILE")" "$(json_escape "$HK_CPUS")" "$(json_escape "$RT_CPUS")" \
+        "$overall" "$PASS_COUNT" "$WARN_COUNT" "$FAIL_COUNT" "$JSON_ITEMS"
+else
+    printf 'SGL-83QR: MISSION-CHECK-%s (pass=%d warn=%d fail=%d)\n' \
+        "$overall" "$PASS_COUNT" "$WARN_COUNT" "$FAIL_COUNT"
+fi
+
+exit "$exit_code"

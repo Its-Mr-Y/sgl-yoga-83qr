@@ -1,0 +1,21 @@
+# Full-hardware encrypted SGL workstation profile for the Lenovo Yoga 83QR
+# (Qualcomm X2E-80-100 Mahua). Adds Bluetooth and ALSA audio userspace support
+# atop the LUKS2 Xfce + Wi-Fi desktop. The external ARM64 kernel (with
+# kernel/hardware.txt drivers), DTB, EFI loader, and radio/SoC firmware remain
+# outside BitBake and outside Git.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-luks-desktop.yml
+
+target:
+  - sgl-yoga-hw-full
+
+local_conf_header:
+  yoga_hw_full: |
+    IMAGE_FSTYPES:pn-sgl-yoga-hw-full = "ext4 tar.gz"
+    SGL_WORKSTATION_PROFILE = "hw-full"
+    # Enable userspace Bluetooth (WCN7850) and ALSA audio (USB-C dock / SoundWire)
+    # alongside the inherited X11, Wi-Fi, polkit, and PAM desktop features.
+    DISTRO_FEATURES:append = " bluetooth alsa"
+    MACHINE_FEATURES:append = " bluetooth alsa rtc"

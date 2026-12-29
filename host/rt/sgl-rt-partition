@@ -1,0 +1,471 @@
+#!/bin/sh
+# Space Grade Linux (SGL) — Mahua 2x6 Real-Time CPU & IRQ Partitioning Tool
+# Target: Lenovo Yoga Slim 7x Gen 11 (83QR, Qualcomm X2E-80-100 Mahua)
+#   Cluster 0 (housekeeping): cpu0-5  (qcom,oryon-2-2, &l2_0, <&scmi_perf 0>)
+#   Cluster 1 (real-time):    cpu6-11 (qcom,oryon-2-1, &l2_1, <&scmi_perf 1>)
+#
+# Steers mutable IRQs to Cluster 0 and launches Space ROS / cFS / F Prime
+# flight software pinned to Cluster 1 with chrt + taskset.
+
+set -eu
+
+PROC_IRQ=${SGL_RT_PROC_IRQ:-/proc/irq}
+PROC_CMDLINE=${SGL_RT_PROC_CMDLINE:-/proc/cmdline}
+SYS_CPU=${SGL_RT_SYS_CPU:-/sys/devices/system/cpu}
+DT_COMPAT=${SGL_RT_DT_COMPAT:-/sys/firmware/devicetree/base/compatible}
+
+HK_CPUS=${SGL_RT_HK_CPUS:-0-5}
+RT_CPUS=${SGL_RT_RT_CPUS:-6-11}
+POLICY=fifo
+PRIO=80
+GOVERNOR=""
+DRY_RUN=0
+DO_STATUS=0
+DO_STEER_IRQS=0
+
+usage() {
+    cat <<'EOF'
+Usage:
+  sgl-rt-partition --status
+  sgl-rt-partition [--dry-run] [--governor GOV] [--hk-cpus LIST] --steer-irqs
+  sgl-rt-partition [--dry-run] [--steer-irqs] [--governor GOV]
+                   [--hk-cpus LIST] [--rt-cpus LIST]
+                   [--policy fifo|rr|other] [--prio N] [--] COMMAND [ARGS...]
+
+Options:
+  -s, --status         Show Mahua cluster, kernel isolation, and IRQ affinity state
+  -n, --dry-run        Print actions and launch command without modifying system state
+      --steer-irqs     Steer default_smp_affinity and mutable IRQs to housekeeping CPUs
+      --apply-irqs     Alias for --steer-irqs
+      --governor GOV   Set cpufreq scaling_governor on real-time CPUs (e.g. performance)
+      --hk-cpus LIST   Housekeeping CPU list (default: 0-5)
+      --rt-cpus LIST   Real-time CPU list (default: 6-11)
+      --policy NAME    Scheduling policy: fifo (default), rr, or other
+      --prio N         Scheduling priority (1-99 for fifo/rr, 0 for other; default: 80)
+  -h, --help           Show this help message
+EOF
+}
+
+die() {
+    printf 'sgl-rt-partition: error: %s\n' "$1" >&2
+    exit 1
+}
+
+read_trimmed() {
+    if [ -r "$1" ]; then
+        tr -d '\r\n' < "$1" 2>/dev/null || true
+    fi
+}
+
+validate_cpulist() {
+    awk -v list="$1" 'BEGIN {
+        if (list == "") exit 1
+        n = split(list, parts, ",")
+        for (i = 1; i <= n; i++) {
+            p = parts[i]
+            if (p ~ /^[0-9]+$/) continue
+            if (p ~ /^[0-9]+-[0-9]+$/) {
+                split(p, r, "-")
+                if (int(r[1]) <= int(r[2])) continue
+            }
+            exit 1
+        }
+        exit 0
+    }'
+}
+
+cpulist_to_hexmask() {
+    awk -v list="$1" 'BEGIN {
+        n = split(list, parts, ",")
+        max_w = 0
+        for (i = 1; i <= n; i++) {
+            p = parts[i]
+            if (index(p, "-") > 0) {
+                split(p, r, "-")
+                s = int(r[1]); e = int(r[2])
+            } else {
+                s = int(p); e = int(p)
+            }
+            for (c = s; c <= e; c++) {
+                if (seen[c]) continue
+                seen[c] = 1
+                w = int(c / 32)
+                b = c % 32
+                pow2 = 1
+                for (k = 0; k < b; k++) pow2 *= 2
+                words[w] += pow2
+                if (w > max_w) max_w = w
+            }
+        }
+        out = ""
+        for (w = max_w; w >= 0; w--) {
+            v = words[w] + 0
+            seg = (w == max_w) ? sprintf("%03x", v) : sprintf(",%08x", v)
+            out = out seg
+        }
+        print out
+    }'
+}
+
+cpulist_is_subset() {
+    # Returns 0 if every CPU in $1 is present in $2.
+    awk -v sub_list="$1" -v sup_list="$2" '
+    function expand(list, arr,    n, i, p, r, s, e, c) {
+        if (list == "") return 0
+        n = split(list, parts, ",")
+        for (i = 1; i <= n; i++) {
+            p = parts[i]
+            if (p ~ /^[0-9]+$/) {
+                arr[int(p)] = 1
+            } else if (p ~ /^[0-9]+-[0-9]+$/) {
+                split(p, r, "-")
+                s = int(r[1]); e = int(r[2])
+                if (s > e) return 0
+                for (c = s; c <= e; c++) arr[c] = 1
+            } else {
+                return 0
+            }
+        }
+        return 1
+    }
+    BEGIN {
+        if (!expand(sub_list, a)) exit 1
+        if (!expand(sup_list, b)) exit 1
+        for (c in a) {
+            if (!(c in b)) exit 1
+        }
+        exit 0
+    }'
+}
+
+cpulists_overlap() {
+    awk -v list_a="$1" -v list_b="$2" '
+    function expand(list, arr,    n, i, p, r, s, e, c) {
+        if (list == "") return 0
+        n = split(list, parts, ",")
+        for (i = 1; i <= n; i++) {
+            p = parts[i]
+            if (p ~ /^[0-9]+$/) {
+                arr[int(p)] = 1
+            } else if (p ~ /^[0-9]+-[0-9]+$/) {
+                split(p, r, "-")
+                s = int(r[1]); e = int(r[2])
+                if (s > e) return 0
+                for (c = s; c <= e; c++) arr[c] = 1
+            } else {
+                return 0
+            }
+        }
+        return 1
+    }
+    BEGIN {
+        if (!expand(list_a, a)) exit 2
+        if (!expand(list_b, b)) exit 2
+        for (c in a) {
+            if (c in b) exit 0
+        }
+        exit 1
+    }'
+}
+
+expand_cpulist() {
+    awk -v list="$1" 'BEGIN {
+        n = split(list, parts, ",")
+        for (i = 1; i <= n; i++) {
+            p = parts[i]
+            if (index(p, "-") > 0) {
+                split(p, r, "-")
+                for (c = int(r[1]); c <= int(r[2]); c++) print c
+            } else {
+                print int(p)
+            }
+        }
+    }'
+}
+
+show_status() {
+    compat="(unavailable)"
+    if [ -r "$DT_COMPAT" ]; then
+        compat=$(tr '\000' ',' < "$DT_COMPAT" 2>/dev/null | sed 's/,$//')
+        [ -n "$compat" ] || compat="(empty)"
+    fi
+
+    cmdline="(unavailable)"
+    if [ -r "$PROC_CMDLINE" ]; then
+        cmdline=$(tr '\r\n' ' ' < "$PROC_CMDLINE" 2>/dev/null | sed 's/ *$//')
+    fi
+
+    possible=$(read_trimmed "$SYS_CPU/possible")
+    online=$(read_trimmed "$SYS_CPU/online")
+    isolated=$(read_trimmed "$SYS_CPU/isolated")
+    nohz_full=$(read_trimmed "$SYS_CPU/nohz_full")
+
+    printf 'SGL Mahua RT Partition Status\n'
+    printf '  Board compatible : %s\n' "$compat"
+    printf '  CPUs possible    : %s\n' "${possible:-(unavailable)}"
+    printf '  CPUs online      : %s\n' "${online:-(unavailable)}"
+    printf '  CPUs isolated    : %s\n' "${isolated:-(none)}"
+    printf '  CPUs nohz_full   : %s\n' "${nohz_full:-(none)}"
+
+    rt_flags=""
+    for tok in $cmdline; do
+        case "$tok" in
+            isolcpus=*|nohz_full=*|rcu_nocbs=*|irqaffinity=*|kthread_cpus=*|preempt=*|threadirqs)
+                rt_flags="${rt_flags:+$rt_flags }$tok"
+                ;;
+        esac
+    done
+    printf '  Cmdline RT flags : %s\n' "${rt_flags:-(none)}"
+
+    printf '  Cluster 0 (HK %s):\n' "$HK_CPUS"
+    for c in $(expand_cpulist "$HK_CPUS"); do
+        gov=$(read_trimmed "$SYS_CPU/cpu$c/cpufreq/scaling_governor")
+        on=$(read_trimmed "$SYS_CPU/cpu$c/online")
+        [ -n "$on" ] || on="1"
+        printf '    cpu%-2s online=%s governor=%s\n' "$c" "$on" "${gov:-n/a}"
+    done
+
+    printf '  Cluster 1 (RT %s):\n' "$RT_CPUS"
+    for c in $(expand_cpulist "$RT_CPUS"); do
+        gov=$(read_trimmed "$SYS_CPU/cpu$c/cpufreq/scaling_governor")
+        on=$(read_trimmed "$SYS_CPU/cpu$c/online")
+        [ -n "$on" ] || on="1"
+        printf '    cpu%-2s online=%s governor=%s\n' "$c" "$on" "${gov:-n/a}"
+    done
+
+    def_aff=$(read_trimmed "$PROC_IRQ/default_smp_affinity")
+    printf '  IRQ default mask : %s (target HK %s -> 0x%s)\n' \
+        "${def_aff:-(unavailable)}" "$HK_CPUS" "$(cpulist_to_hexmask "$HK_CPUS")"
+
+    total_irq=0
+    confined_irq=0
+    outside_irq=0
+    outside_samples=""
+    if [ -d "$PROC_IRQ" ]; then
+        for d in "$PROC_IRQ"/[0-9]*; do
+            [ -d "$d" ] || continue
+            aff_file="$d/smp_affinity_list"
+            [ -r "$aff_file" ] || continue
+            cur=$(read_trimmed "$aff_file")
+            [ -n "$cur" ] || continue
+            total_irq=$((total_irq + 1))
+            if cpulist_is_subset "$cur" "$HK_CPUS"; then
+                confined_irq=$((confined_irq + 1))
+            else
+                outside_irq=$((outside_irq + 1))
+                if [ "$outside_irq" -le 8 ]; then
+                    irq_num=${d##*/}
+                    outside_samples="${outside_samples:+$outside_samples, }${irq_num}(${cur})"
+                fi
+            fi
+        done
+    fi
+
+    printf '  IRQs inspected   : total=%d hk_confined=%d outside_hk=%d\n' \
+        "$total_irq" "$confined_irq" "$outside_irq"
+    if [ -n "$outside_samples" ]; then
+        printf '  Outside HK sample: %s\n' "$outside_samples"
+    fi
+
+    if [ -n "$isolated" ] && cpulist_is_subset "$RT_CPUS" "$isolated"; then
+        printf '  Assessment       : Cluster 1 (%s) isolated in kernel sysfs\n' "$RT_CPUS"
+    else
+        printf '  Assessment       : Cluster 1 (%s) NOT isolated in %s/isolated\n' "$RT_CPUS" "$SYS_CPU"
+    fi
+}
+
+steer_irqs() {
+    hk_mask=$(cpulist_to_hexmask "$HK_CPUS")
+    def_file="$PROC_IRQ/default_smp_affinity"
+
+    if [ -e "$def_file" ]; then
+        cur_def=$(read_trimmed "$def_file")
+        if [ "$DRY_RUN" -eq 1 ]; then
+            printf '[dry-run] write %s -> %s (was %s)\n' "$hk_mask" "$def_file" "${cur_def:-unknown}"
+        else
+            if ! printf '%s\n' "$hk_mask" > "$def_file" 2>/dev/null; then
+                die "cannot write $def_file (run as root or use --dry-run)"
+            fi
+            printf 'IRQ default_smp_affinity: %s -> %s\n' "${cur_def:-unknown}" "$hk_mask"
+        fi
+    else
+        printf 'IRQ default_smp_affinity: %s not present (skipping)\n' "$def_file" >&2
+    fi
+
+    already_ok=0
+    steered=0
+    would_steer=0
+    skipped_fixed=0
+
+    if [ -d "$PROC_IRQ" ]; then
+        for d in "$PROC_IRQ"/[0-9]*; do
+            [ -d "$d" ] || continue
+            aff_file="$d/smp_affinity_list"
+            [ -r "$aff_file" ] || continue
+            cur=$(read_trimmed "$aff_file")
+            [ -n "$cur" ] || continue
+            if cpulist_is_subset "$cur" "$HK_CPUS"; then
+                already_ok=$((already_ok + 1))
+                continue
+            fi
+            irq_num=${d##*/}
+            if [ "$DRY_RUN" -eq 1 ]; then
+                would_steer=$((would_steer + 1))
+                if [ "$would_steer" -le 12 ]; then
+                    printf '[dry-run] steer irq %s (%s -> %s)\n' "$irq_num" "$cur" "$HK_CPUS"
+                fi
+            else
+                if printf '%s\n' "$HK_CPUS" > "$aff_file" 2>/dev/null; then
+                    steered=$((steered + 1))
+                else
+                    skipped_fixed=$((skipped_fixed + 1))
+                fi
+            fi
+        done
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] IRQ summary: already_ok=%d would_steer=%d target=%s\n' \
+            "$already_ok" "$would_steer" "$HK_CPUS"
+    else
+        printf 'IRQ summary: steered=%d already_ok=%d skipped_fixed=%d target=%s\n' \
+            "$steered" "$already_ok" "$skipped_fixed" "$HK_CPUS"
+    fi
+}
+
+apply_governor() {
+    [ -n "$GOVERNOR" ] || return 0
+    for c in $(expand_cpulist "$RT_CPUS"); do
+        gov_file="$SYS_CPU/cpu$c/cpufreq/scaling_governor"
+        [ -e "$gov_file" ] || continue
+        cur=$(read_trimmed "$gov_file")
+        if [ "$DRY_RUN" -eq 1 ]; then
+            printf '[dry-run] write %s -> %s (was %s)\n' "$GOVERNOR" "$gov_file" "${cur:-unknown}"
+        else
+            if ! printf '%s\n' "$GOVERNOR" > "$gov_file" 2>/dev/null; then
+                die "cannot write $gov_file (run as root or use --dry-run)"
+            fi
+        fi
+    done
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -s|--status)
+            DO_STATUS=1
+            shift
+            ;;
+        -n|--dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        --steer-irqs|--apply-irqs)
+            DO_STEER_IRQS=1
+            shift
+            ;;
+        --governor)
+            [ "$#" -ge 2 ] || die "--governor requires a value"
+            GOVERNOR=$2
+            shift 2
+            ;;
+        --hk-cpus)
+            [ "$#" -ge 2 ] || die "--hk-cpus requires a CPU list"
+            HK_CPUS=$2
+            shift 2
+            ;;
+        --rt-cpus)
+            [ "$#" -ge 2 ] || die "--rt-cpus requires a CPU list"
+            RT_CPUS=$2
+            shift 2
+            ;;
+        --policy)
+            [ "$#" -ge 2 ] || die "--policy requires fifo, rr, or other"
+            POLICY=$2
+            shift 2
+            ;;
+        --prio)
+            [ "$#" -ge 2 ] || die "--prio requires an integer"
+            PRIO=$2
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            die "unknown option: $1"
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+validate_cpulist "$HK_CPUS" || die "invalid --hk-cpus list: $HK_CPUS"
+validate_cpulist "$RT_CPUS" || die "invalid --rt-cpus list: $RT_CPUS"
+if cpulists_overlap "$HK_CPUS" "$RT_CPUS"; then
+    die "--hk-cpus ($HK_CPUS) and --rt-cpus ($RT_CPUS) must not overlap"
+fi
+
+case "$PRIO" in
+    ''|*[!0-9]*) die "invalid --prio: $PRIO" ;;
+esac
+
+case "$POLICY" in
+    fifo)
+        chrt_flag="-f"
+        [ "$PRIO" -ge 1 ] && [ "$PRIO" -le 99 ] || die "fifo priority must be 1..99"
+        ;;
+    rr)
+        chrt_flag="-r"
+        [ "$PRIO" -ge 1 ] && [ "$PRIO" -le 99 ] || die "rr priority must be 1..99"
+        ;;
+    other)
+        chrt_flag="-o"
+        [ "$PRIO" -eq 0 ] || die "other priority must be 0"
+        ;;
+    *)
+        die "unsupported --policy: $POLICY (expected fifo, rr, or other)"
+        ;;
+esac
+
+if [ "$DO_STATUS" -eq 1 ]; then
+    show_status
+    exit 0
+fi
+
+# If --dry-run is invoked alone with no command and no --steer-irqs, preview IRQ steering.
+if [ "$#" -eq 0 ] && [ "$DO_STEER_IRQS" -eq 0 ] && [ -z "$GOVERNOR" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+        DO_STEER_IRQS=1
+    else
+        usage >&2
+        exit 2
+    fi
+fi
+
+if [ "$DO_STEER_IRQS" -eq 1 ]; then
+    steer_irqs
+fi
+
+if [ -n "$GOVERNOR" ]; then
+    apply_governor
+fi
+
+if [ "$#" -gt 0 ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] exec taskset -c %s chrt %s %s' "$RT_CPUS" "$chrt_flag" "$PRIO"
+        for arg in "$@"; do
+            printf ' %s' "$arg"
+        done
+        printf '\n'
+        exit 0
+    fi
+    command -v taskset >/dev/null 2>&1 || die "taskset not found in PATH"
+    command -v chrt >/dev/null 2>&1 || die "chrt not found in PATH"
+    exec taskset -c "$RT_CPUS" chrt "$chrt_flag" "$PRIO" "$@"
+fi

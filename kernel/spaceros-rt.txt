@@ -1,0 +1,37 @@
+# Built-in real-time and determinism additions for Space ROS / flight software
+# on Lenovo Yoga Slim 7x Gen 11 (83QR, Qualcomm X2E-80-100 Mahua).
+# Layered atop the hw-full kernel (yoga83qr.cfg + install/wifi/luks + hardware.txt).
+# Hardware partition: Cluster 0 (cpu0-5, qcom,oryon-2-2) housekeeping;
+#                     Cluster 1 (cpu6-11, qcom,oryon-2-1) isolated real-time.
+# Monolithic policy: CONFIG_MODULES and CONFIG_PREEMPT_RT remain disabled;
+# boot with: isolcpus=nohz,domain,managed_irq,6-11 nohz_full=6-11 rcu_nocbs=6-11 irqaffinity=0-5 preempt=full threadirqs
+#
+# Preemption (boot-time preempt=full via PREEMPT_DYNAMIC; compatible with !PREEMPT_RT)
+PREEMPT
+PREEMPT_DYNAMIC
+# Tickless CPU isolation, RCU callback offload, and high-resolution timers
+CPU_ISOLATION
+NO_HZ_FULL
+RCU_NOCB_CPU
+HIGH_RES_TIMERS
+# Asymmetric Mahua cluster scheduling, cpusets, and scheduler observability
+SCHED_MC
+SCHEDSTATS
+CGROUPS
+CPUSETS
+# POSIX real-time IPC for Space ROS / cFS / F Prime (POSIX_MQUEUE depends on NET)
+NET
+POSIX_MQUEUE
+# Mahua SCMI DVFS (scmi_perf 0/1), cluster BWMON (pmu@100c400/100d400), and APSS WDT (watchdog@17600000)
+CPU_FREQ
+CPU_FREQ_GOV_PERFORMANCE
+CPU_FREQ_GOV_SCHEDUTIL
+ARM_SCMI_PROTOCOL
+ARM_SCMI_CPUFREQ
+QCOM_CPUCP_MBOX
+QCOM_ICC_BWMON
+WATCHDOG
+QCOM_WDT
+# Runtime /proc/config.gz verification for sgl-system-check
+IKCONFIG
+IKCONFIG_PROC
