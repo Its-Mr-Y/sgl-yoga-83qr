@@ -1,0 +1,244 @@
+#!/bin/bash
+# Strictly read-only diagnostic helper for Yoga Slim 7x Gen 11 (83QR) i2c0,
+# undocumented i2c0@0x5b, HID/input switches, and PMK8850 RTC/SDAM sysfs state.
+#
+# Safety guarantee: never performs I2C writes, never invokes i2cset/i2ctransfer
+# writes, never passes a register-pointer write to i2cget, and never uses
+# i2cdetect quick-write (-q).
+
+set -u
+
+SYSFS_ROOT=${SGL_SYSFS_ROOT:-/sys}
+DT_ROOT=${SGL_DT_ROOT:-/sys/firmware/devicetree/base}
+DO_SCAN=0
+DO_RECEIVE_BYTE=0
+BUS_OVERRIDE=${SGL_I2C0_BUS:-}
+HAS_BUS_OVERRIDE=0
+[ -n "${SGL_I2C0_BUS+x}" ] && [ -n "$SGL_I2C0_BUS" ] && HAS_BUS_OVERRIDE=1
+
+usage() {
+    cat <<'EOF'
+Usage: sgl-i2c0-probe-readonly [OPTIONS]
+
+Inspect i2c0 (b80000.i2c), bound HID devices (0x2c, 0x3a), undocumented 0x5b,
+gpio-keys switches, and PMK8850 RTC/SDAM read-only via sysfs and devicetree.
+
+Options:
+  --bus N             Use i2c-N instead of auto-discovering b80000.i2c
+  --scan              Run read-only `i2cdetect -y -r N` (SMBus Receive Byte only)
+  --receive-byte      If 0x5b has no bound driver, run `i2cget -y N 0x5b`
+                      (current-address receive-byte read; NO register write)
+  --sysfs-root PATH   Override /sys root (for offline testing)
+  --dt-root PATH      Override /sys/firmware/devicetree/base root
+  -h, --help          Show this help
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --bus)
+            [ "$#" -ge 2 ] || { echo "Missing value for --bus" >&2; exit 2; }
+            BUS_OVERRIDE=$2
+            HAS_BUS_OVERRIDE=1
+            shift 2
+            ;;
+        --scan)
+            DO_SCAN=1
+            shift
+            ;;
+        --receive-byte)
+            DO_RECEIVE_BYTE=1
+            shift
+            ;;
+        --sysfs-root)
+            [ "$#" -ge 2 ] || { echo "Missing value for --sysfs-root" >&2; exit 2; }
+            SYSFS_ROOT=$2
+            shift 2
+            ;;
+        --dt-root)
+            [ "$#" -ge 2 ] || { echo "Missing value for --dt-root" >&2; exit 2; }
+            DT_ROOT=$2
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+validate_bus_num() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    return 0
+}
+
+if [ "$HAS_BUS_OVERRIDE" -eq 1 ]; then
+    BUS_OVERRIDE=${BUS_OVERRIDE#i2c-}
+    if ! validate_bus_num "$BUS_OVERRIDE"; then
+        echo "Invalid I2C bus '$BUS_OVERRIDE': expected non-negative integer or i2c-N" >&2
+        exit 2
+    fi
+fi
+
+read_trim() {
+    local p=$1
+    [ -r "$p" ] || return 1
+    tr -d '\0' < "$p" | tr '\n' ' ' | sed 's/[[:space:]]*$//'
+}
+
+resolve_i2c0_bus() {
+    local dev name of_target candidate
+    if [ -n "$BUS_OVERRIDE" ]; then
+        validate_bus_num "$BUS_OVERRIDE" || return 1
+        printf '%s\n' "$BUS_OVERRIDE"
+        return 0
+    fi
+    for dev in "$SYSFS_ROOT"/bus/i2c/devices/i2c-*; do
+        [ -e "$dev" ] || continue
+        name=$(read_trim "$dev/name" || true)
+        of_target=$(readlink -f "$dev/of_node" 2>/dev/null || readlink "$dev/of_node" 2>/dev/null || true)
+        case "$name:$of_target" in
+            *b80000*|*/i2c@b80000*)
+                candidate=${dev##*i2c-}
+                validate_bus_num "$candidate" || continue
+                printf '%s\n' "$candidate"
+                return 0
+                ;;
+        esac
+    done
+    if [ -e "$SYSFS_ROOT/bus/i2c/devices/i2c-0" ]; then
+        printf '0\n'
+        return 0
+    fi
+    return 1
+}
+
+echo "=== Devicetree i2c0 & 0x5b check ==="
+dt_i2c0="$DT_ROOT/soc@0/geniqup@bc0000/i2c@b80000"
+if [ -d "$dt_i2c0" ]; then
+    echo "DT node: $dt_i2c0"
+    echo "  status: $(read_trim "$dt_i2c0/status" || echo "<default:okay>")"
+    for child in "$dt_i2c0"/*; do
+        [ -d "$child" ] || continue
+        compat=$(read_trim "$child/compatible" || echo "<none>")
+        echo "  child: ${child##*/} (compatible=$compat)"
+    done
+    has_5b=0
+    for node5b in "$dt_i2c0"/*@5b; do
+        if [ -e "$node5b" ]; then
+            has_5b=1
+            break
+        fi
+    done
+    if [ "$has_5b" -eq 0 ]; then
+        echo "  0x5b: no DT child node defined (expected; kept unbound)"
+    fi
+else
+    echo "DT node not present at $dt_i2c0"
+fi
+
+echo
+echo "=== Sysfs i2c0 adapter & devices ==="
+bus_num=$(resolve_i2c0_bus || true)
+if [ -n "$bus_num" ] && ! validate_bus_num "$bus_num"; then
+    echo "Invalid resolved I2C bus number: $bus_num" >&2
+    exit 2
+fi
+if [ -z "$bus_num" ]; then
+    echo "No i2c0 adapter found under $SYSFS_ROOT/bus/i2c/devices"
+else
+    adapter="$SYSFS_ROOT/bus/i2c/devices/i2c-$bus_num"
+    echo "Adapter: i2c-$bus_num (name='$(read_trim "$adapter/name" || echo unknown)')"
+    echo "  runtime_status: $(read_trim "$adapter/power/runtime_status" || echo unknown)"
+    found_child=0
+    for dev in "$SYSFS_ROOT/bus/i2c/devices/${bus_num}-"*; do
+        [ -e "$dev" ] || continue
+        found_child=1
+        dname=$(read_trim "$dev/name" || echo unknown)
+        modalias=$(read_trim "$dev/modalias" || echo unknown)
+        drv=$(readlink "$dev/driver" 2>/dev/null || true)
+        drv=${drv##*/}
+        wakeup=$(read_trim "$dev/power/wakeup" || echo none)
+        rt=$(read_trim "$dev/power/runtime_status" || echo unknown)
+        echo "  device ${dev##*/}: name=$dname driver=${drv:-unbound} modalias=$modalias wakeup=$wakeup runtime=$rt"
+    done
+    [ "$found_child" -eq 1 ] || echo "  (no i2c-${bus_num}-* child devices registered)"
+fi
+
+echo
+echo "=== HID & gpio-keys input sysfs ==="
+for hid in "$SYSFS_ROOT"/bus/hid/devices/*; do
+    [ -e "$hid" ] || continue
+    drv=$(readlink "$hid/driver" 2>/dev/null || true)
+    drv=${drv##*/}
+    echo "  hid ${hid##*/}: driver=${drv:-unbound} uevent=$(read_trim "$hid/uevent" | tr ' ' ',')"
+done
+for ev in "$SYSFS_ROOT"/class/input/event*; do
+    [ -e "$ev" ] || continue
+    evname=$(read_trim "$ev/device/name" || echo unknown)
+    sw=$(read_trim "$ev/device/capabilities/sw" || true)
+    if [ "$evname" = "gpio-keys" ] || [ -n "$sw" ]; then
+        echo "  ${ev##*/}: name='$evname' sw_caps='${sw:-none}'"
+    fi
+done
+
+echo
+echo "=== PMK8850 RTC & NVMEM metadata (read-only) ==="
+for rtc in "$SYSFS_ROOT"/class/rtc/rtc*; do
+    [ -e "$rtc" ] || continue
+    echo "  ${rtc##*/}: name='$(read_trim "$rtc/name" || echo unknown)' since_epoch=$(read_trim "$rtc/since_epoch" || echo unknown)"
+done
+for nv in "$SYSFS_ROOT"/bus/nvmem/devices/*; do
+    [ -e "$nv" ] || continue
+    echo "  nvmem ${nv##*/}: type=$(read_trim "$nv/type" || echo unknown)"
+done
+
+if [ "$DO_SCAN" -eq 1 ]; then
+    echo
+    echo "=== Read-only I2C scan (i2cdetect -y -r) ==="
+    if [ -z "$bus_num" ]; then
+        echo "Cannot scan: i2c0 bus number unresolved" >&2
+        exit 1
+    fi
+    if ! command -v i2cdetect >/dev/null 2>&1; then
+        echo "i2cdetect not installed (install i2c-tools to run --scan)" >&2
+        exit 1
+    fi
+    if [ ! -c "/dev/i2c-$bus_num" ]; then
+        echo "Missing /dev/i2c-$bus_num (ensure CONFIG_I2C_CHARDEV=y and root/i2c group permissions)" >&2
+        exit 1
+    fi
+    i2cdetect -y -r "$bus_num"
+fi
+
+if [ "$DO_RECEIVE_BYTE" -eq 1 ]; then
+    echo
+    echo "=== Read-only receive-byte check on 0x5b (no register write) ==="
+    if [ -z "$bus_num" ]; then
+        echo "Cannot read 0x5b: i2c0 bus number unresolved" >&2
+        exit 1
+    fi
+    dev_5b="$SYSFS_ROOT/bus/i2c/devices/${bus_num}-005b"
+    if [ -e "$dev_5b/driver" ] || [ -L "$dev_5b/driver" ]; then
+        drv=$(readlink "$dev_5b/driver" 2>/dev/null || true)
+        echo "Refusing probe: ${bus_num}-005b already bound to driver ${drv##*/}" >&2
+        exit 1
+    fi
+    if ! command -v i2cget >/dev/null 2>&1; then
+        echo "i2cget not installed (install i2c-tools to run --receive-byte)" >&2
+        exit 1
+    fi
+    if [ ! -c "/dev/i2c-$bus_num" ]; then
+        echo "Missing /dev/i2c-$bus_num (ensure CONFIG_I2C_CHARDEV=y)" >&2
+        exit 1
+    fi
+    # Passing no register address issues SMBus Receive Byte (pure read, zero writes).
+    i2cget -y "$bus_num" 0x5b
+fi

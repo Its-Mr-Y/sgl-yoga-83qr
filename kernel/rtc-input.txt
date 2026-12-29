@@ -1,0 +1,20 @@
+# Built-in kernel additions for feat/compat-rtc-ec-lid-input (Yoga Slim 7x Gen 11 / 83QR).
+# Follows the kernel/hardware.txt convention: bare symbol names for scripts/config --enable.
+# Hardware RTC (PMK8850) and SPMI SDAM NVMEM (read-only inspection; host/time-sync persists time)
+RTC_CLASS
+RTC_DRV_PM8XXX
+NVMEM_SPMI_SDAM
+RTC_HCTOSYS
+# Camera privacy LED (TLMM 111) and LED class/trigger support
+NEW_LEDS
+LEDS_CLASS
+LEDS_GPIO
+LEDS_TRIGGERS
+# GPIO switches (SW_LID TLMM 92, SW_CAMERA_LENS_COVER TLMM 99) and evdev input
+KEYBOARD_GPIO
+INPUT_EVDEV
+# I2C HID touchpad (i2c0@0x2c), keyboard (i2c0@0x3a), and touchscreen (i2c8@0x14)
+I2C_HID_OF
+HID_MULTITOUCH
+# Userspace /dev/i2c-* character device for read-only probing (e.g. i2c0@0x5b)
+I2C_CHARDEV

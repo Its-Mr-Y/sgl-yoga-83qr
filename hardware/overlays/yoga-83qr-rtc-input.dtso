@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Yoga Slim 7x Gen 11 (83QR / X2E-80-100 Mahua) RTC, lid/privacy GPIO, LED,
+ * and I2C HID input compatibility overlay for the pinned v7.4 board DTS.
+ *
+ * Safe to stack onto the Mahua-adapted glymur-lenovo-yoga-slim7x DTB:
+ *   - Uses only phandles and node paths present in v7.4 glymur-lenovo-yoga-slim7x.dts.
+ *   - Preserves TLMM gpio-reserved-ranges (including GPIO 65 EC reset) and
+ *     all thermal critical trip points untouched.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/input/gpio-keys.h>
+
+/*
+ * PMK8850 RTC & SDAM policy:
+ *   - Keep qcom,no-alarm; (alarm IRQ is owned by ADSP).
+ *   - Do NOT add allow-set-time (hardware RTC counter is read-only under TZ/PMIC).
+ *   - Do NOT add qcom,uefi-rtc-info (Yoga 83QR boots with efi=noruntime and
+ *     CONFIG_EFIVAR_FS disabled; qcom,uefi-rtc-info causes pm8xxx_rtc_probe_offset()
+ *     to return -EPROBE_DEFER when runtime efivars are unavailable).
+ *   - Do NOT attach speculative nvmem-cells to &pmk8850_sdam_2 (nvram@7100):
+ *     only reboot_reason@48 (bits = <1 7>) is verified in pmk8850.dtsi, and
+ *     writing a 4-byte u32 offset to an unverified SDAM address risks corrupting
+ *     reboot_reason or undocumented PBS/PMIC state. Keep host/time-sync active
+ *     until a read-only SDAM inspection on physical 83QR proves a free 4-byte
+ *     region.
+ */
+&pmk8850_rtc {
+	qcom,no-alarm;
+};
+
+&{/gpio-keys} {
+	/*
+	 * Hall lid sensor (TLMM 92, GPIO_ACTIVE_LOW, EV_SW / SW_LID).
+	 * Wake only on lid open (EV_ACT_DEASSERTED). Unlike x1e80100 Yoga Slim 7x,
+	 * glymur-lenovo-yoga-slim7x.dts has no gpio71 lid-pull-n-pins subnode on
+	 * &hall_int_n_default; verify SW_LID transitions with evtest on physical 83QR
+	 * before relying on HandleLidSwitch=suspend.
+	 */
+	switch-lid {
+		debounce-interval = <15>;
+		wakeup-source;
+		wakeup-event-action = <EV_ACT_DEASSERTED>;
+	};
+
+	/*
+	 * Camera privacy slider (TLMM 99, GPIO_ACTIVE_LOW, EV_SW / SW_CAMERA_LENS_COVER).
+	 * Debounce mechanical shutter transitions; keep wakeup-source absent so
+	 * toggling camera privacy never wakes a suspended laptop.
+	 */
+	switch-camera-privacy {
+		debounce-interval = <15>;
+	};
+};
+
+/*
+ * Camera privacy / indicator LED (TLMM 111, GPIO_ACTIVE_HIGH -> white:indicator).
+ * Requires CONFIG_NEW_LEDS, CONFIG_LEDS_CLASS, and CONFIG_LEDS_GPIO in kernel.
+ */
+&privacy_led {
+	default-state = "off";
+	panic-indicator;
+};
+
+/*
+ * I2C0 (400 kHz, gpio0/gpio1): touchpad@2c, keyboard@3a, and undocumented @ 0x5b.
+ *   - Keep wakeup-source on touchpad@2c (TLMM 3 -> PDC) and keyboard@3a (TLMM 67 -> PDC).
+ *   - Leave 0x5b unbound here; do not guess a compatible or driver binding.
+ *     Read-only probe on physical 83QR: inspect sysfs/ACPI or run
+ *     `i2cdetect -y -r 0` (read-byte mode, avoiding write-probe side effects)
+ *     followed by targeted read-only `i2cget` checks if device identification is needed.
+ */
+&i2c0 {
+	touchpad@2c {
+		wakeup-source;
+	};
+
+	keyboard@3a {
+		wakeup-source;
+	};
+};
+
+/*
+ * I2C8 (400 kHz, gpio32/gpio33): touchscreen@14 (TLMM 51 IRQ, TLMM 48 reset).
+ * Keep post-power-on-delay-ms = <200> and keep wakeup-source absent so accidental
+ * screen contact does not wake the laptop while closed or in transit.
+ */
+&i2c8 {
+	touchscreen@14 {
+		post-power-on-delay-ms = <200>;
+	};
+};
