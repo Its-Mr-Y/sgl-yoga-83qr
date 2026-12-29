@@ -1,0 +1,78 @@
+name: DT Audit & Unit Tests
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/dt-audit.yml'
+      - 'hardware/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'kernel/**'
+      - 'host/**'
+      - 'meta-sgl-lenovo-glymur/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dt-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install dtc and cpio
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends device-tree-compiler cpio
+
+      - name: Syntax-check Python tools
+        run: |
+          python3 -B -m py_compile scripts/sgl-dt-audit.py host/bench/sgl-hw-bench host/bench/sgl-bench-compare.py tests/test_dt_audit_bench.py
+
+      - name: Run full unit test suite
+        run: |
+          python3 -B -m unittest discover -s tests -v
+
+      - name: Audit board DTS, overlays, and repo hygiene
+        run: |
+          python3 -B scripts/sgl-dt-audit.py \
+            --dts hardware/glymur-lenovo-yoga-slim7x.dts \
+            --check-repo \
+            --strict \
+            --markdown \
+            --out /tmp/sgl-dt-audit-scorecard.md
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f /tmp/sgl-dt-audit-scorecard.md ]; then
+            cat /tmp/sgl-dt-audit-scorecard.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          rm -f /tmp/sgl-dt-audit-scorecard.md
+
+          while IFS= read -r -d '' dts; do
+            [ "$dts" = "hardware/glymur-lenovo-yoga-slim7x.dts" ] && continue
+            echo "Auditing additional board DTS: $dts"
+            python3 -B scripts/sgl-dt-audit.py --dts "$dts" --strict
+          done < <(find hardware kernel meta-sgl-lenovo-glymur -type f -name '*.dts' -print0 2>/dev/null)
+
+          while IFS= read -r -d '' dtso; do
+            echo "Auditing overlay: $dtso"
+            grep -q '/dts-v1/;' "$dtso"
+            grep -q '/plugin/;' "$dtso"
+            if ! grep -qE '^[[:space:]]*#include[[:space:]]+[<"]dt-bindings/' "$dtso"; then
+              cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp "$dtso" -o /tmp/overlay.pp.dts
+              dtc -I dts -O dtb -@ -o /tmp/overlay.dtbo /tmp/overlay.pp.dts
+              rm -f /tmp/overlay.pp.dts /tmp/overlay.dtbo
+            fi
+          done < <(find hardware kernel meta-sgl-lenovo-glymur -type f -name '*.dtso' -print0 2>/dev/null)
+
+      - name: Smoke-test sgl-hw-bench mock collection and verification
+        run: |
+          python3 -B host/bench/sgl-hw-bench collect --mode mock --window 0 --out /tmp/sgl-bench-mock.json
+          python3 -B host/bench/sgl-hw-bench verify /tmp/sgl-bench-mock.json
+          python3 -B host/bench/sgl-bench-compare.py /tmp/sgl-bench-mock.json /tmp/sgl-bench-mock.json --labels base target --strict
+          rm -f /tmp/sgl-bench-mock.json
