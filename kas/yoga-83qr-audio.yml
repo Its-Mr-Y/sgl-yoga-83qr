@@ -1,0 +1,35 @@
+# Xfce desktop with Wi-Fi and speaker-safe ALSA UCM2 / PulseAudio userspace for
+# the Lenovo Yoga Slim 7x Gen 11 (83QR). The external kernel, audio DT overlay,
+# and local vendor DSP firmware remain separate from Git and this image.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-wifi.yml
+
+target:
+  - sgl-yoga-wifi
+
+local_conf_header:
+  yoga_audio: |
+    DISTRO_FEATURES:append = " alsa pulseaudio"
+    # sgl-yoga-disk.bb sets NO_RECOMMENDATIONS = "1", so request the board UCM2
+    # package, split ALSA utilities, and PulseAudio ALSA/udev modules explicitly.
+    SGL_AUDIO_PACKAGES = " \
+        yoga-83qr-ucm2 \
+        alsa-ucm-conf \
+        alsa-utils-alsaucm \
+        alsa-utils-amixer \
+        alsa-utils-aplay \
+        alsa-utils-alsactl \
+        alsa-utils-alsamixer \
+        alsa-utils-speaker-test \
+        pulseaudio-server \
+        pulseaudio-misc \
+        pulseaudio-module-alsa-card \
+        pulseaudio-module-alsa-sink \
+        pulseaudio-module-alsa-source \
+        pulseaudio-module-udev-detect \
+    "
+    IMAGE_INSTALL:append:pn-sgl-yoga-desktop = " ${SGL_AUDIO_PACKAGES}"
+    IMAGE_INSTALL:append:pn-sgl-yoga-wifi = " ${SGL_AUDIO_PACKAGES}"
+    IMAGE_INSTALL:append:pn-sgl-yoga-luks-desktop = " ${SGL_AUDIO_PACKAGES}"
