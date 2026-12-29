@@ -1,0 +1,14 @@
+# Yoga 83QR input, lid/privacy switch, logind, and safe I2C probe overlay.
+# Includes the graphical desktop profile for standalone builds, or compose
+# ahead of derived profiles (e.g. kas/yoga-83qr-input.yml:kas/yoga-83qr-wifi.yml).
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-desktop.yml
+
+local_conf_header:
+  yoga_input: |
+    IMAGE_INSTALL:append:pn-sgl-yoga-disk = " sgl-input-config"
+    IMAGE_INSTALL:append:pn-sgl-yoga-desktop = " sgl-input-config i2c-tools evtest"
+    IMAGE_INSTALL:append:pn-sgl-yoga-wifi = " sgl-input-config i2c-tools evtest"
+    IMAGE_INSTALL:append:pn-sgl-yoga-luks-desktop = " sgl-input-config i2c-tools evtest"
