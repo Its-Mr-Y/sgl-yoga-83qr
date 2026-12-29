@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Opt-in DT overlay for Lenovo Yoga Slim 7x Gen 11 (83QR / Mahua):
+ * PCIe5 NVMe peak-throughput interconnect & RPMh corner OPP voting.
+ *
+ * Pin-asserts Gen5 capability (max-link-speed = <5>) on &pcie5 and raises
+ * &pcie5_opp_table performance voting for Gen4 x4 and Gen5 link states while
+ * keeping exact opp-hz / opp-level lookup keys required by pcie-qcom.c:
+ *  - Gen4 x4 (opp-64000000-4): upgrades required-opps to rpmhpd_opp_nom and
+ *    raises cpu-pcie doorbell interconnect peak vote from 1 kBps to 1 GB/s.
+ *  - Gen5 x1/x2/x4: raises cpu-pcie peak vote to 500 MB/s (x1) / 1 GB/s (x2/x4)
+ *    and upgrades Gen5 x4 required-opps to rpmhpd_opp_turbo.
+ */
+/dts-v1/;
+/plugin/;
+
+&pcie5 {
+	max-link-speed = <5>;
+};
+
+&pcie5_opp_table {
+	/* GEN 4 x4 */
+	opp-64000000-4 {
+		required-opps = <&rpmhpd_opp_nom>;
+		opp-peak-kBps = <7876000 1000000>;
+	};
+
+	/* GEN 5 x1 */
+	opp-32000000-5 {
+		required-opps = <&rpmhpd_opp_nom>;
+		opp-peak-kBps = <3938000 500000>;
+	};
+
+	/* GEN 5 x2 */
+	opp-64000000-5 {
+		required-opps = <&rpmhpd_opp_nom>;
+		opp-peak-kBps = <7876000 1000000>;
+	};
+
+	/* GEN 5 x4 */
+	opp-128000000-5 {
+		required-opps = <&rpmhpd_opp_turbo>;
+		opp-peak-kBps = <15753000 1000000>;
+	};
+};

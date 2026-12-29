@@ -1,0 +1,33 @@
+# Opt-in built-in kernel config additions for the experimental Yoga 83QR (X2E-80-100 Mahua)
+# performance and overclock lab (not enabled in default hw-kernel.py or full-kernel.py builds).
+# Format matches kernel/hardware.txt for use with scripts/config --enable.
+# CPU SCMI DVFS, boost-capable cpufreq driver, and schedutil/performance/userspace governors
+CPU_FREQ
+CPU_FREQ_STAT
+CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
+CPU_FREQ_GOV_PERFORMANCE
+CPU_FREQ_GOV_SCHEDUTIL
+CPU_FREQ_GOV_USERSPACE
+ARM_SCMI_PROTOCOL
+ARM_SCMI_TRANSPORT_MAILBOX
+ARM_SCMI_CPUFREQ
+PM_OPP
+ENERGY_MODEL
+# Thermal sensors, step-wise / IPA power-allocator governors, and writable passive/hot trips
+QCOM_TSENS
+THERMAL_DEFAULT_GOV_STEP_WISE
+THERMAL_GOV_STEP_WISE
+THERMAL_GOV_POWER_ALLOCATOR
+THERMAL_WRITABLE_TRIPS
+CPU_THERMAL
+DEVFREQ_THERMAL
+# Devfreq and interconnect bandwidth monitor scaling (Adreno X2-85 GPU & CPU BWMON)
+PM_DEVFREQ
+PM_DEVFREQ_EVENT
+DEVFREQ_GOV_SIMPLE_ONDEMAND
+DEVFREQ_GOV_PERFORMANCE
+DEVFREQ_GOV_USERSPACE
+DEVFREQ_GOV_PASSIVE
+QCOM_ICC_BWMON
+# Multi-queue I/O scheduler for PCIe5 NVMe throughput/latency tuning
+MQ_IOSCHED_KYBER
