@@ -1,0 +1,36 @@
+# Composable kas overlay for Adreno X2-85 GPU (Freedreno/Turnip), Iris/AV1E
+# video acceleration, and CDSP FastRPC userspace tooling on the Yoga 83QR (Mahua).
+#
+# Layer onto an existing Yoga desktop profile, for example:
+#   kas build kas/yoga-83qr-luks-desktop.yml:kas/yoga-83qr-gpu-media.yml
+#
+# The kernel remains external (PREFERRED_PROVIDER_virtual/kernel = "linux-dummy");
+# apply meta-sgl-lenovo-glymur/recipes-kernel/linux/files/yoga-83qr-gpu-media.cfg
+# to the Linux v7.4+ kernel build. Proprietary Qualcomm firmware stays out of Git.
+header:
+  version: 14
+
+local_conf_header:
+  yoga_desktop: |
+    # Override yoga-83qr-desktop.yml so opengl and vulkan are available to Mesa/Turnip.
+    DISTRO_FEATURES:append = " x11 pam xattr acl ipv4 ipv6 opengl vulkan"
+    DISTRO_FEATURES:remove = "wayland"
+    VIRTUAL-RUNTIME_graphical_init_manager = "lxdm"
+    XSERVER = "xserver-xorg xf86-video-modesetting xf86-video-fbdev xf86-input-libinput"
+    DISTRO_TYPE = "release"
+  yoga_gpu_media: |
+    # Build Mesa with Freedreno (Gallium OpenGL/GLES) and Turnip (Vulkan) for Adreno X2-85.
+    PACKAGECONFIG:append:pn-mesa = " gallium freedreno opengl egl gles gbm dri3 vulkan"
+    # Install open-source graphics, Vulkan, VA-API, and V4L2 tools only into desktop images
+    # so installer/initramfs targets stay minimal.
+    SGL_GPU_MEDIA_PACKAGES = "\
+        mesa-megadriver mesa-vulkan-drivers \
+        libegl-mesa libgl-mesa libgles2-mesa libgbm \
+        vulkan-loader vulkan-tools \
+        libva libva-utils v4l-utils \
+    "
+    IMAGE_INSTALL:append:pn-sgl-yoga-desktop = " ${SGL_GPU_MEDIA_PACKAGES}"
+    IMAGE_INSTALL:append:pn-sgl-yoga-wifi = " ${SGL_GPU_MEDIA_PACKAGES}"
+    IMAGE_INSTALL:append:pn-sgl-yoga-luks-desktop = " ${SGL_GPU_MEDIA_PACKAGES}"
+    # Kernel fragment for external or Yocto kernel builds:
+    # meta-sgl-lenovo-glymur/recipes-kernel/linux/files/yoga-83qr-gpu-media.cfg
