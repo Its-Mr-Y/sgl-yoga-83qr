@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Battery life & deep-idle power management DT overlay for
+ * Lenovo Yoga Slim 7x Gen 11 (83QR / Mahua, Linux v7.4 base DTS).
+ *
+ * - Disables unpopulated WWAN (&pcie6, &pcie6_phy, &vreg_wwan).
+ * - Enables USB2 HS resume termination handling on &usb_0, &usb_1, &usb_2
+ *   (matches upstream post-v7.4 glymur.dtsi).
+ * - Allows load-based LPM/HPM mode switching on verified RPMH PHY/repeater LDOs
+ *   without altering regulator-min-microvolt, regulator-max-microvolt, or
+ *   boot-time regulator-initial-mode.
+ * - Preserves TLMM GPIO 65 EC reset reservation, 12-CPU Mahua topology, and
+ *   all thermal critical trips.
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+
+/* Unpopulated WWAN slot */
+&pcie6 {
+	status = "disabled";
+};
+
+&pcie6_phy {
+	status = "disabled";
+};
+
+&vreg_wwan {
+	status = "disabled";
+};
+
+/* USB3/USB2 DWC3 HS resume terminations for runtime/system suspend */
+&usb_0 {
+	snps,resume-hs-terminations;
+};
+
+&usb_1 {
+	snps,resume-hs-terminations;
+};
+
+&usb_2 {
+	snps,resume-hs-terminations;
+};
+
+/* Verified RPMH LDOs (PHY / eUSB2 repeater rails): allow LPM/HPM DRMS */
+&vreg_l7b_e0 {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+				   RPMH_REGULATOR_MODE_HPM>;
+};
+
+&vreg_l1c_e1 {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+				   RPMH_REGULATOR_MODE_HPM>;
+};
+
+&vreg_l4c_e1 {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+				   RPMH_REGULATOR_MODE_HPM>;
+};
+
+&vreg_l2f_e0 {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+				   RPMH_REGULATOR_MODE_HPM>;
+};
+
+&vreg_l3f_e0 {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+				   RPMH_REGULATOR_MODE_HPM>;
+};
+
+&vreg_l1f_e1 {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+				   RPMH_REGULATOR_MODE_HPM>;
+};
+
+&vreg_l2f_e1 {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+				   RPMH_REGULATOR_MODE_HPM>;
+};
+
+&vreg_l4f_e1 {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+				   RPMH_REGULATOR_MODE_HPM>;
+};
+
+&vreg_l1h_e0 {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+				   RPMH_REGULATOR_MODE_HPM>;
+};
+
+&vreg_l2h_e0 {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+				   RPMH_REGULATOR_MODE_HPM>;
+};
+
+&vreg_l4h_e0 {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+				   RPMH_REGULATOR_MODE_HPM>;
+};

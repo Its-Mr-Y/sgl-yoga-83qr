@@ -1,0 +1,95 @@
+# Staged kernel command-line plan for Yoga Slim 7x Gen 11 (83QR / Mahua) battery & deep-idle PM.
+#
+# IMPORTANT:
+#   - CONFIG_CMDLINE_FORCE=y is pinned in kernel/yoga83qr.cfg and kernel/required-builtins.txt.
+#     Changing any kernel argument requires rebuilding SGL.EFI (bootloader cmdline edits are ignored).
+#   - Keep USB rescue media (images/sgl-83qr-recovery) ready before testing any stage on hardware.
+#   - All stages below are documented from static audit of v7.4 DTS and SGL build scripts;
+#     physical Yoga 83QR hardware validation is pending and must be stepped one stage at a time.
+#
+# ==============================================================================
+# 1. Historical Baseline (Stage 0 — current installed hardware kernel cmdline)
+# ==============================================================================
+# Inherited from kernel/yoga83qr.cfg -> scripts/live-kernel.py -> scripts/install-kernel.py / hw-kernel.py:
+#   dtb=/YOGA.DTB initrd=/INITRD.GZ acpi=off rdinit=/init console=tty0 loglevel=7 panic=0
+#   clk_ignore_unused pd_ignore_unused regulator_ignore_unused
+#   efi=noruntime,debug earlycon=efifb keep_bootcon ignore_loglevel printk.time=1
+#   systemd.unit=graphical.target systemd.show_status=yes systemd.log_target=console systemd.log_color=0
+#
+# Why the three *_ignore_unused flags existed in v1:
+#   - v1 booted on EFI framebuffer only (DRM_EFIDRM / DRM_SIMPLEDRM) with DRM_MSM,
+#     CLK_GLYMUR_DISPCC, PHY_QCOM_EDP, PCI, PCIE_QCOM, BLK_DEV_NVME, REMOTEPROC, and
+#     QCOM_PMIC_GLINK all disabled. Without *_ignore_unused, Linux late_initcall cleanup
+#     (clk_disable_unused, genpd_power_off_unused, regulator_init_complete) would gate
+#     UEFI-initialized display clocks, MDSS/MMCX/MXC power domains, and eDP regulators.
+#   - kernel/hardware.txt + kernel/patches/0001-*.patch & 0002-*.patch now enable native
+#     Linux consumers (DRM_MSM, CLK_GLYMUR_DISPCC, CLK_GLYMUR_GPUCC, PHY_QCOM_EDP,
+#     DRM_PANEL_SAMSUNG_ATNA33XC20, PCIE_QCOM, BLK_DEV_NVME, ATH12K, REMOTEPROC,
+#     QCOM_PMIC_GLINK, SND_SOC_X1E80100), enabling staged removal.
+#
+# ==============================================================================
+# 2. New Power-Management Kernel Arguments
+# ==============================================================================
+#   pcie_aspm.policy=powersupersave
+#     Enables PCIe ASPM L0s, L1, and L1.1/L1.2 substates across active root ports
+#     (pcie4 WCN7850 Wi-Fi, pcie5 NVMe SSD) where hardware-supported.
+#
+#   nvme_core.default_ps_max_latency_us=5500
+#     Allows NVMe Autonomous Power State Transitions (APST) up to 5500 us total
+#     transition latency so the SSD enters low-power PS states when idle without
+#     incurring deeper states exceeding 5.5 ms latency.
+#
+# ==============================================================================
+# 3. Staged Removal & Verification Matrix
+# ==============================================================================
+# Never drop all three *_ignore_unused flags in a single untested jump. Advance one
+# stage per verified boot so any panel blank, hung rail, or missing device is isolated.
+#
+# Stage 1 — Enable PM kernel config + ASPM/APST args (retain all 3 *_ignore_unused flags)
+#   Add:    pcie_aspm.policy=powersupersave nvme_core.default_ps_max_latency_us=5500
+#   Remove: (none)
+#   Verify:
+#     - Boot to Xfce desktop; confirm eDP panel (msmdrmfb), NVMe root, Wi-Fi (ath12k), USB.
+#     - Check /sys/module/pcie_aspm/parameters/policy == [powersupersave].
+#     - Check nvme_core APST table and PCIe4/PCIe5 link stability under I/O and idle.
+#     - Check /sys/kernel/debug/qcom_stats/{aosd,cxsd,ddr} exists and increments.
+#
+# Stage 2 — Remove regulator_ignore_unused (retain clk_ignore_unused pd_ignore_unused)
+#   Add:    pcie_aspm.policy=powersupersave nvme_core.default_ps_max_latency_us=5500
+#   Remove: regulator_ignore_unused
+#   Verify:
+#     - Confirm regulator_init_complete does not cut eDP, NVMe, Wi-Fi, USB, or audio rails.
+#     - Confirm unpopulated WWAN rail (vreg_wwan) is off when pcie6 is disabled.
+#     - Check dmesg for unexpected regulator disable failures or panel blackouts.
+#
+# Stage 3 — Remove pd_ignore_unused (retain clk_ignore_unused)
+#   Add:    pcie_aspm.policy=powersupersave nvme_core.default_ps_max_latency_us=5500
+#   Remove: regulator_ignore_unused pd_ignore_unused
+#   Verify:
+#     - Confirm genpd_power_off_unused powers down unused GDSCs / rpmhpd domains safely
+#       while display (DISP_CC_MDSS_CORE_GDSC, MMCX/MXC), PCIe4/5, and USB remain active.
+#     - Confirm CXSD and AOSD sleep counts in /sys/kernel/debug/qcom_stats/ advance in
+#       idle and s2idle without hang on wake.
+#
+# Stage 4 — Remove clk_ignore_unused (full clock/PD/regulator power gating)
+#   Add:    pcie_aspm.policy=powersupersave nvme_core.default_ps_max_latency_us=5500
+#   Remove: clk_ignore_unused pd_ignore_unused regulator_ignore_unused
+#   Optional (non-debug build per docs/HARDWARE-KERNEL.md):
+#     Drop earlycon=efifb keep_bootcon once LUKS unlock prompt is verified without them.
+#   Verify:
+#     - Full cold boot, LUKS2 passphrase prompt, Xfce login, display brightness, Wi-Fi,
+#       USB-C / dock, suspend-to-idle (s2idle) wake, and sustained idle power draw.
+#
+# ==============================================================================
+# 4. Target Command Lines (exact CONFIG_CMDLINE strings)
+# ==============================================================================
+
+STAGE1_CMDLINE="dtb=/YOGA.DTB initrd=/INITRD.GZ acpi=off rdinit=/init console=tty0 loglevel=7 panic=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused pcie_aspm.policy=powersupersave nvme_core.default_ps_max_latency_us=5500 efi=noruntime,debug earlycon=efifb keep_bootcon ignore_loglevel printk.time=1 systemd.unit=graphical.target systemd.show_status=yes systemd.log_target=console systemd.log_color=0"
+
+STAGE2_CMDLINE="dtb=/YOGA.DTB initrd=/INITRD.GZ acpi=off rdinit=/init console=tty0 loglevel=7 panic=0 clk_ignore_unused pd_ignore_unused pcie_aspm.policy=powersupersave nvme_core.default_ps_max_latency_us=5500 efi=noruntime,debug earlycon=efifb keep_bootcon ignore_loglevel printk.time=1 systemd.unit=graphical.target systemd.show_status=yes systemd.log_target=console systemd.log_color=0"
+
+STAGE3_CMDLINE="dtb=/YOGA.DTB initrd=/INITRD.GZ acpi=off rdinit=/init console=tty0 loglevel=7 panic=0 clk_ignore_unused pcie_aspm.policy=powersupersave nvme_core.default_ps_max_latency_us=5500 efi=noruntime,debug earlycon=efifb keep_bootcon ignore_loglevel printk.time=1 systemd.unit=graphical.target systemd.show_status=yes systemd.log_target=console systemd.log_color=0"
+
+STAGE4_CMDLINE="dtb=/YOGA.DTB initrd=/INITRD.GZ acpi=off rdinit=/init console=tty0 loglevel=7 panic=0 pcie_aspm.policy=powersupersave nvme_core.default_ps_max_latency_us=5500 efi=noruntime,debug earlycon=efifb keep_bootcon ignore_loglevel printk.time=1 systemd.unit=graphical.target systemd.show_status=yes systemd.log_target=console systemd.log_color=0"
+
+STAGE4_QUIET_CMDLINE="dtb=/YOGA.DTB initrd=/INITRD.GZ acpi=off rdinit=/init console=tty0 loglevel=4 panic=0 pcie_aspm.policy=powersupersave nvme_core.default_ps_max_latency_us=5500 efi=noruntime systemd.unit=graphical.target systemd.show_status=yes systemd.log_target=console systemd.log_color=0"
