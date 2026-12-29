@@ -1,0 +1,632 @@
+#!/bin/bash
+# sgl-gpu-oc-ctl: Inspect and control Adreno X2-85 (Mahua 44060000 / 3d00000.gpu)
+# devfreq min/max frequencies and governor with automatic thermal abort watchdog.
+#
+# Stock max OPP: 1350000000 Hz (1350 MHz, TURBO_L1).
+# Experimental OPPs unlocked by hardware/overlays/yoga-83qr-gpu-oc-exp.dtso:
+#   1550000000 Hz (1550 MHz, TURBO_L3, opp-level 448, ACD 0xa8295ffd)
+#   1700000000 Hz (1700 MHz, TURBO_L4, opp-level 452, ACD 0x88295ffd)
+#   1850000000 Hz (1850 MHz, TURBO_L5, opp-level 456, ACD 0x88285ffd)
+#
+# Safety invariants:
+#   - Never exceeds upstream OPP table bounds or bypasses 115000 mC critical trips.
+#   - Automatic thermal abort restores stock <= 1350 MHz limits if any tsens > 95000 mC.
+
+set -u
+
+SGL_SYSFS_ROOT="${SGL_SYSFS_ROOT:-/sys}"
+SGL_GPU_DEVFREQ="${SGL_GPU_DEVFREQ:-}"
+SGL_STATE_DIR="${SGL_STATE_DIR:-/run/sgl-gpu-oc-ctl}"
+SGL_THERMAL_THRESHOLD_MC="${SGL_THERMAL_THRESHOLD_MC:-95000}"
+
+STOCK_MAX_HZ=1350000000
+MAX_SAFE_THRESHOLD_MC=105000
+
+info() { printf '%s\n' "$*"; }
+warn() { printf 'WARN: %s\n' "$*" >&2; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+need_arg() {
+    [ $# -ge 2 ] || die "Missing value for option '$1'"
+}
+
+is_uint() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+is_int() {
+    case "$1" in
+        ''|-) return 1 ;;
+        -*) is_uint "${1#-}" ;;
+        *) is_uint "$1" ;;
+    esac
+}
+
+to_dec_int() {
+    local v=$1
+    if [ "${v#-}" != "$v" ]; then
+        printf '%d' $(( -10#${v#-} ))
+    else
+        printf '%d' $(( 10#$v ))
+    fi
+}
+
+read_trim() {
+    local path=$1 val
+    [ -r "$path" ] || return 1
+    IFS= read -r val < "$path" || return 1
+    val=${val%$'\r'}
+    printf '%s' "$val"
+}
+
+write_sysfs() {
+    local path=$1 val=$2
+    [ -e "$path" ] || { warn "Missing sysfs path: $path"; return 1; }
+    [ -w "$path" ] || { warn "Not writable (need root?): $path"; return 1; }
+    printf '%s\n' "$val" > "$path" 2>/dev/null || { warn "Failed writing '$val' to $path"; return 1; }
+    return 0
+}
+
+validate_threshold_mc() {
+    local raw=$1 t
+    is_uint "$raw" || die "Thermal threshold must be an integer in millidegrees C (got '$raw')"
+    t=$((10#$raw))
+    [ "$t" -ge 50000 ] || die "Thermal threshold ${t} mC is unreasonably low (< 50 C)"
+    [ "$t" -le "$MAX_SAFE_THRESHOLD_MC" ] || die "Refusing watchdog threshold ${t} mC (> ${MAX_SAFE_THRESHOLD_MC} mC; hardware critical is 115000 mC)"
+}
+
+format_temp_c() {
+    local mc=$1
+    if [ "$mc" -le -999999 ]; then
+        printf 'n/a'
+        return
+    fi
+    if [ "$mc" -lt 0 ]; then
+        local abs=$(( -mc ))
+        printf -- '-%d.%d C' $((abs / 1000)) $(((abs % 1000) / 100))
+    else
+        printf '%d.%d C' $((mc / 1000)) $(((mc % 1000) / 100))
+    fi
+}
+
+find_gpu_devfreq() {
+    local df_dir d name compat
+    if [ -n "$SGL_GPU_DEVFREQ" ]; then
+        [ -d "$SGL_GPU_DEVFREQ" ] || die "SGL_GPU_DEVFREQ directory does not exist: $SGL_GPU_DEVFREQ"
+        printf '%s' "$SGL_GPU_DEVFREQ"
+        return 0
+    fi
+    df_dir="$SGL_SYSFS_ROOT/class/devfreq"
+    [ -d "$df_dir" ] || die "Devfreq sysfs missing ($df_dir); ensure PM_DEVFREQ and Adreno GPU driver/firmware are active"
+
+    shopt -s nullglob
+    for d in "$df_dir"/*3d00000* "$df_dir"/*adreno* "$df_dir"/*gpu*; do
+        [ -d "$d" ] && { shopt -u nullglob; printf '%s' "$d"; return 0; }
+    done
+    for d in "$df_dir"/*; do
+        [ -d "$d" ] || continue
+        name=$(basename "$d")
+        if [ -r "$d/device/of_node/compatible" ]; then
+            compat=$(tr '\0' ' ' < "$d/device/of_node/compatible" 2>/dev/null || printf '')
+            case "$compat" in
+                *adreno*) shopt -u nullglob; printf '%s' "$d"; return 0 ;;
+            esac
+        fi
+        case "$name" in
+            *kgsl*|*gfx*) shopt -u nullglob; printf '%s' "$d"; return 0 ;;
+        esac
+    done
+    shopt -u nullglob
+    die "No Adreno GPU devfreq device found under $df_dir (note: Adreno requires gen80100_sqe.fw / GMU firmware to probe)"
+}
+
+scan_thermals() {
+    local threshold_mc=$((10#$1)) z zname ztype raw_temp temp
+    THERMAL_MAX_MC=-999999
+    THERMAL_MAX_DESC="none"
+    GPU_THERMAL_MAX_MC=-999999
+    GPU_THERMAL_MAX_DESC="none"
+    THERMAL_TRIPS=""
+    THERMAL_SENSOR_COUNT=0
+
+    shopt -s nullglob
+    for z in "$SGL_SYSFS_ROOT"/class/thermal/thermal_zone*; do
+        [ -r "$z/temp" ] || continue
+        raw_temp=$(read_trim "$z/temp") || continue
+        is_int "$raw_temp" || continue
+        temp=$(to_dec_int "$raw_temp")
+        THERMAL_SENSOR_COUNT=$((THERMAL_SENSOR_COUNT + 1))
+        zname=$(basename "$z")
+        ztype=$(read_trim "$z/type" || printf 'unknown')
+        if [ "$temp" -gt "$THERMAL_MAX_MC" ]; then
+            THERMAL_MAX_MC=$temp
+            THERMAL_MAX_DESC="$zname ($ztype)"
+        fi
+        case "$ztype" in
+            *gpu*|*gpuss*)
+                if [ "$temp" -gt "$GPU_THERMAL_MAX_MC" ]; then
+                    GPU_THERMAL_MAX_MC=$temp
+                    GPU_THERMAL_MAX_DESC="$zname ($ztype)"
+                fi
+                ;;
+        esac
+        if [ "$temp" -gt "$threshold_mc" ]; then
+            THERMAL_TRIPS="${THERMAL_TRIPS}${zname} (${ztype}): $(format_temp_c "$temp") (${temp} mC)"$'\n'
+        fi
+    done
+    shopt -u nullglob
+}
+
+require_thermals() {
+    if [ "${THERMAL_SENSOR_COUNT:-0}" -le 0 ]; then
+        die "No readable thermal sensors found under $SGL_SYSFS_ROOT/class/thermal; refusing unguarded GPU OC operation"
+    fi
+}
+
+parse_freq_hz() {
+    local raw=$1 avail=$2 hz f mhz df
+    case "$raw" in
+        *[Mm][Hh][Zz])
+            mhz=${raw%[Mm][Hh][Zz]}
+            is_uint "$mhz" || die "Invalid MHz frequency '$raw'"
+            hz=$((10#$mhz * 1000000))
+            ;;
+        *[Mm])
+            mhz=${raw%[Mm]}
+            is_uint "$mhz" || die "Invalid MHz frequency '$raw'"
+            hz=$((10#$mhz * 1000000))
+            ;;
+        *)
+            is_uint "$raw" || die "Invalid frequency '$raw' (use Hz like 1700000000 or MHz like 1700M)"
+            if [ "$((10#$raw))" -lt 10000 ]; then
+                hz=$((10#$raw * 1000000))
+            else
+                hz=$((10#$raw))
+            fi
+            ;;
+    esac
+
+    if [ -n "$avail" ]; then
+        for f in $avail; do
+            is_uint "$f" || continue
+            df=$((10#$f))
+            [ "$df" -eq "$hz" ] && { printf '%s' "$hz"; return 0; }
+        done
+        die "Frequency $hz Hz ($((hz / 1000000)) MHz) is not in available_frequencies ($avail)"
+    fi
+    printf '%s' "$hz"
+}
+
+validate_governor() {
+    local dev=$1 req_gov=$2 govs
+    govs=$(read_trim "$dev/available_governors" || printf '')
+    if [ -n "$govs" ]; then
+        case " $govs " in
+            *" $req_gov "*) ;;
+            *) die "Governor '$req_gov' not in available_governors ($govs)" ;;
+        esac
+    fi
+}
+
+save_baseline() {
+    local dev=$1 minf maxf gov
+    [ ! -L "$SGL_STATE_DIR" ] || die "Refusing symlinked SGL_STATE_DIR: $SGL_STATE_DIR"
+    mkdir -p -m 0755 "$SGL_STATE_DIR" 2>/dev/null || return 0
+    [ -w "$SGL_STATE_DIR" ] || return 0
+    [ -f "$SGL_STATE_DIR/baseline.saved" ] && return 0
+
+    minf=$(read_trim "$dev/min_freq" || printf '')
+    maxf=$(read_trim "$dev/max_freq" || printf '')
+    gov=$(read_trim "$dev/governor" || printf '')
+    [ -n "$minf" ] && printf '%s\n' "$minf" > "$SGL_STATE_DIR/min_freq"
+    [ -n "$maxf" ] && printf '%s\n' "$maxf" > "$SGL_STATE_DIR/max_freq"
+    [ -n "$gov" ] && printf '%s\n' "$gov" > "$SGL_STATE_DIR/governor"
+    date -u +%s > "$SGL_STATE_DIR/baseline.saved" 2>/dev/null || : > "$SGL_STATE_DIR/baseline.saved"
+}
+
+clear_state() {
+    local f
+    [ -d "$SGL_STATE_DIR" ] && [ ! -L "$SGL_STATE_DIR" ] || return 0
+    for f in \
+        "$SGL_STATE_DIR/baseline.saved" \
+        "$SGL_STATE_DIR/min_freq" \
+        "$SGL_STATE_DIR/max_freq" \
+        "$SGL_STATE_DIR/governor"; do
+        [ -f "$f" ] && rm -f "$f" 2>/dev/null || true
+    done
+    rmdir "$SGL_STATE_DIR" 2>/dev/null || true
+}
+
+safe_stock_min_hz() {
+    local avail=$1 f df best=""
+    for f in $avail; do
+        is_uint "$f" || continue
+        df=$((10#$f))
+        if [ -z "$best" ] || [ "$df" -lt "$best" ]; then
+            best=$df
+        fi
+    done
+    printf '%s' "$best"
+}
+
+safe_stock_max_hz() {
+    local avail=$1 f df best=0
+    for f in $avail; do
+        is_uint "$f" || continue
+        df=$((10#$f))
+        if [ "$df" -le "$STOCK_MAX_HZ" ] && [ "$df" -gt "$best" ]; then
+            best=$df
+        fi
+    done
+    if [ "$best" -eq 0 ]; then
+        safe_stock_min_hz "$avail"
+        return
+    fi
+    printf '%s' "$best"
+}
+
+apply_min_max() {
+    local dev=$1 new_min=$((10#$2)) new_max=$((10#$3)) raw_min raw_max cur_min=0 cur_max=0
+    raw_min=$(read_trim "$dev/min_freq" || printf '0')
+    raw_max=$(read_trim "$dev/max_freq" || printf '0')
+    is_uint "$raw_min" && cur_min=$((10#$raw_min))
+    is_uint "$raw_max" && cur_max=$((10#$raw_max))
+
+    [ "$new_min" -le "$new_max" ] || die "Requested min_freq ($new_min) exceeds max_freq ($new_max)"
+
+    if [ "$new_min" -gt "$cur_max" ]; then
+        write_sysfs "$dev/max_freq" "$new_max" || return 1
+        write_sysfs "$dev/min_freq" "$new_min" || return 1
+    elif [ "$new_max" -lt "$cur_min" ]; then
+        write_sysfs "$dev/min_freq" "$new_min" || return 1
+        write_sysfs "$dev/max_freq" "$new_max" || return 1
+    else
+        write_sysfs "$dev/max_freq" "$new_max" || return 1
+        write_sysfs "$dev/min_freq" "$new_min" || return 1
+    fi
+}
+
+pick_safe_governor() {
+    local govs=$1 cand
+    for cand in msm-adreno-tz simple_ondemand powersave; do
+        case " $govs " in
+            *" $cand "*) printf '%s' "$cand"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+thermal_abort() {
+    local dev=$1 reason=${2:-thermal threshold exceeded} avail govs target_gov=""
+    local safe_min safe_max
+    warn "GPU THERMAL ABORT triggered: $reason"
+    avail=$(read_trim "$dev/available_frequencies" || printf '')
+    safe_min=$(safe_stock_min_hz "$avail")
+    safe_max=$(safe_stock_max_hz "$avail")
+
+    if [ -r "$SGL_STATE_DIR/max_freq" ]; then
+        local bmax
+        bmax=$(read_trim "$SGL_STATE_DIR/max_freq" || printf '')
+        if is_uint "$bmax" && [ "$((10#$bmax))" -le "$STOCK_MAX_HZ" ]; then
+            safe_max=$((10#$bmax))
+        fi
+    fi
+    if [ -r "$SGL_STATE_DIR/min_freq" ]; then
+        local bmin
+        bmin=$(read_trim "$SGL_STATE_DIR/min_freq" || printf '')
+        if is_uint "$bmin" && { [ -z "$safe_max" ] || [ "$((10#$bmin))" -le "$safe_max" ]; }; then
+            safe_min=$((10#$bmin))
+        fi
+    fi
+
+    if [ -n "$safe_min" ] && [ -n "$safe_max" ]; then
+        apply_min_max "$dev" "$safe_min" "$safe_max" || true
+    fi
+
+    govs=$(read_trim "$dev/available_governors" || printf '')
+    if [ -r "$SGL_STATE_DIR/governor" ]; then
+        local bgov
+        bgov=$(read_trim "$SGL_STATE_DIR/governor" || printf '')
+        [ "$bgov" != "performance" ] && target_gov=$bgov
+    fi
+    if [ -z "$target_gov" ]; then
+        target_gov=$(pick_safe_governor "$govs" || printf '')
+    fi
+    [ -n "$target_gov" ] && write_sysfs "$dev/governor" "$target_gov" || true
+    info "GPU aborted to safe limits: min=${safe_min:-unchanged} Hz, max=${safe_max:-unchanged} Hz, governor=${target_gov:-unchanged}"
+}
+
+cmd_status() {
+    local dev gov govs curf minf maxf avail f df mhz tag oc_unlocked=0 any_opp=0
+    dev=$(find_gpu_devfreq)
+    gov=$(read_trim "$dev/governor" || printf 'n/a')
+    govs=$(read_trim "$dev/available_governors" || printf 'n/a')
+    curf=$(read_trim "$dev/cur_freq" || printf 'n/a')
+    minf=$(read_trim "$dev/min_freq" || printf 'n/a')
+    maxf=$(read_trim "$dev/max_freq" || printf 'n/a')
+    avail=$(read_trim "$dev/available_frequencies" || printf '')
+
+    info "=== SGL Adreno GPU OC Status ==="
+    info "Devfreq device     : $dev"
+    info "Governor           : $gov (available: $govs)"
+    info "Frequencies (Hz)   : min=$minf  cur=$curf  max=$maxf"
+    info "Available OPPs     :"
+    for f in $avail; do
+        is_uint "$f" || continue
+        any_opp=1
+        df=$((10#$f))
+        mhz=$((df / 1000000))
+        tag=""
+        case "$df" in
+            1350000000) tag=" [stock max TURBO_L1]" ;;
+            1550000000) tag=" [EXP TURBO_L3, ACD 0xa8295ffd]"; oc_unlocked=1 ;;
+            1700000000) tag=" [EXP TURBO_L4, ACD 0x88295ffd]"; oc_unlocked=1 ;;
+            1850000000) tag=" [EXP TURBO_L5, ACD 0x88285ffd]"; oc_unlocked=1 ;;
+        esac
+        info "  - $df Hz (${mhz} MHz)$tag"
+    done
+    [ "$any_opp" -eq 0 ] && info "  (none reported)"
+    if [ "$oc_unlocked" -eq 1 ]; then
+        info "Speedbin OC OPPs   : UNLOCKED (TURBO_L3/L4/L5 visible)"
+    else
+        info "Speedbin OC OPPs   : STOCK/LOCKED (<= 1350 MHz; apply yoga-83qr-gpu-oc-exp.dtso to unlock)"
+    fi
+
+    validate_threshold_mc "$SGL_THERMAL_THRESHOLD_MC"
+    scan_thermals "$SGL_THERMAL_THRESHOLD_MC"
+    info "GPU hottest        : $(format_temp_c "$GPU_THERMAL_MAX_MC") at $GPU_THERMAL_MAX_DESC"
+    info "System hottest     : $(format_temp_c "$THERMAL_MAX_MC") at $THERMAL_MAX_DESC (sensors: $THERMAL_SENSOR_COUNT, abort guard: $(format_temp_c "$((10#$SGL_THERMAL_THRESHOLD_MC))"))"
+    if [ "$THERMAL_SENSOR_COUNT" -le 0 ]; then
+        warn "No readable thermal sensors found under $SGL_SYSFS_ROOT/class/thermal"
+    elif [ -n "$THERMAL_TRIPS" ]; then
+        warn "Zones currently above $(format_temp_c "$((10#$SGL_THERMAL_THRESHOLD_MC))"):"
+        printf '%s' "$THERMAL_TRIPS" >&2
+    fi
+}
+
+cmd_set() {
+    local dev avail req_min="" req_max="" req_gov="" threshold_mc="$SGL_THERMAL_THRESHOLD_MC"
+    local watch=0 interval=1 cur_min cur_max new_min new_max
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --min)          need_arg "$@"; req_min=$2; shift 2 ;;
+            --max)          need_arg "$@"; req_max=$2; shift 2 ;;
+            --governor)     need_arg "$@"; req_gov=$2; shift 2 ;;
+            --threshold-mc) need_arg "$@"; threshold_mc=$2; shift 2 ;;
+            --interval)     need_arg "$@"; interval=$2; shift 2 ;;
+            --watch)        watch=1; shift ;;
+            *) die "Unknown option for set: $1" ;;
+        esac
+    done
+    [ -n "$req_min$req_max$req_gov" ] || die "Specify at least one of --min, --max, or --governor"
+    validate_threshold_mc "$threshold_mc"
+    threshold_mc=$((10#$threshold_mc))
+    is_uint "$interval" && [ "$((10#$interval))" -ge 1 ] || die "Interval must be integer >= 1s (got '$interval')"
+    interval=$((10#$interval))
+
+    dev=$(find_gpu_devfreq)
+    avail=$(read_trim "$dev/available_frequencies" || printf '')
+    cur_min=$(read_trim "$dev/min_freq" || printf '0')
+    cur_max=$(read_trim "$dev/max_freq" || printf '0')
+    is_uint "$cur_min" && cur_min=$((10#$cur_min)) || cur_min=0
+    is_uint "$cur_max" && cur_max=$((10#$cur_max)) || cur_max=0
+
+    new_min=$cur_min
+    new_max=$cur_max
+    [ -n "$req_min" ] && new_min=$(parse_freq_hz "$req_min" "$avail")
+    [ -n "$req_max" ] && new_max=$(parse_freq_hz "$req_max" "$avail")
+    [ "$new_min" -le "$new_max" ] || die "min_freq ($new_min Hz) cannot exceed max_freq ($new_max Hz)"
+
+    [ -n "$req_gov" ] && validate_governor "$dev" "$req_gov"
+
+    if [ "$new_max" -gt "$STOCK_MAX_HZ" ] || [ "$req_gov" = "performance" ] || [ "$watch" -eq 1 ]; then
+        scan_thermals "$threshold_mc"
+        require_thermals
+        if [ -n "$THERMAL_TRIPS" ] && { [ "$new_max" -gt "$STOCK_MAX_HZ" ] || [ "$req_gov" = "performance" ]; }; then
+            die "Thermal guard active (> $(format_temp_c "$threshold_mc")); refusing GPU OC / performance lock:"$'\n'"$THERMAL_TRIPS"
+        fi
+    fi
+
+    save_baseline "$dev"
+    if [ -n "$req_gov" ]; then
+        write_sysfs "$dev/governor" "$req_gov" || exit 1
+    fi
+    apply_min_max "$dev" "$new_min" "$new_max" || exit 1
+
+    info "Applied GPU devfreq: min=${new_min} Hz ($((new_min / 1000000)) MHz), max=${new_max} Hz ($((new_max / 1000000)) MHz)${req_gov:+, governor=$req_gov}"
+    if [ "$watch" -eq 1 ]; then
+        cmd_watchdog --threshold-mc "$threshold_mc" --interval "$interval"
+    fi
+}
+
+cmd_reset() {
+    local dev avail safe_min safe_max govs target_gov=""
+    dev=$(find_gpu_devfreq)
+    avail=$(read_trim "$dev/available_frequencies" || printf '')
+    safe_min=$(safe_stock_min_hz "$avail")
+    safe_max=$(safe_stock_max_hz "$avail")
+
+    if [ -r "$SGL_STATE_DIR/max_freq" ]; then
+        local bmax
+        bmax=$(read_trim "$SGL_STATE_DIR/max_freq" || printf '')
+        is_uint "$bmax" && [ "$((10#$bmax))" -le "$STOCK_MAX_HZ" ] && safe_max=$((10#$bmax))
+    fi
+    if [ -r "$SGL_STATE_DIR/min_freq" ]; then
+        local bmin
+        bmin=$(read_trim "$SGL_STATE_DIR/min_freq" || printf '')
+        if is_uint "$bmin" && { [ -z "$safe_max" ] || [ "$((10#$bmin))" -le "$safe_max" ]; }; then
+            safe_min=$((10#$bmin))
+        fi
+    fi
+
+    govs=$(read_trim "$dev/available_governors" || printf '')
+    if [ -r "$SGL_STATE_DIR/governor" ]; then
+        target_gov=$(read_trim "$SGL_STATE_DIR/governor" || printf '')
+        if [ "$target_gov" = "performance" ]; then
+            validate_threshold_mc "$SGL_THERMAL_THRESHOLD_MC"
+            scan_thermals "$SGL_THERMAL_THRESHOLD_MC"
+            if [ "$THERMAL_SENSOR_COUNT" -le 0 ] || [ -n "$THERMAL_TRIPS" ]; then
+                target_gov=$(pick_safe_governor "$govs" || printf '%s' "$target_gov")
+            fi
+        fi
+    else
+        target_gov=$(pick_safe_governor "$govs" || printf '')
+    fi
+
+    [ -n "$safe_min" ] && [ -n "$safe_max" ] && { apply_min_max "$dev" "$safe_min" "$safe_max" || exit 1; }
+    [ -n "$target_gov" ] && { write_sysfs "$dev/governor" "$target_gov" || exit 1; }
+    clear_state
+    info "Restored stock/baseline GPU devfreq: min=${safe_min:-unchanged} Hz, max=${safe_max:-unchanged} Hz, governor=${target_gov:-unchanged}"
+}
+
+cmd_watchdog() {
+    local threshold_mc="$SGL_THERMAL_THRESHOLD_MC" interval=1 once=0 dev aborted=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --threshold-mc) need_arg "$@"; threshold_mc=$2; shift 2 ;;
+            --interval)     need_arg "$@"; interval=$2; shift 2 ;;
+            --once)         once=1; shift ;;
+            *) die "Unknown option for watchdog: $1" ;;
+        esac
+    done
+    validate_threshold_mc "$threshold_mc"
+    threshold_mc=$((10#$threshold_mc))
+    is_uint "$interval" && [ "$((10#$interval))" -ge 1 ] || die "Interval must be integer >= 1s (got '$interval')"
+    interval=$((10#$interval))
+
+    dev=$(find_gpu_devfreq)
+    trap 'info "GPU watchdog stopped."; exit 0' INT TERM
+
+    while :; do
+        scan_thermals "$threshold_mc"
+        require_thermals
+        if [ -n "$THERMAL_TRIPS" ]; then
+            if [ "$aborted" -eq 0 ]; then
+                thermal_abort "$dev" "sensor(s) > $(format_temp_c "$threshold_mc"): ${THERMAL_TRIPS//$'\n'/; }"
+                aborted=1
+            else
+                warn "Thermal zone still > $(format_temp_c "$threshold_mc"): $(format_temp_c "$THERMAL_MAX_MC") at $THERMAL_MAX_DESC"
+            fi
+            [ "$once" -eq 1 ] && exit 1
+        else
+            if [ "$once" -eq 1 ]; then
+                info "GPU thermal OK: gpu=$(format_temp_c "$GPU_THERMAL_MAX_MC"), system=$(format_temp_c "$THERMAL_MAX_MC") (<= $(format_temp_c "$threshold_mc"))"
+                exit 0
+            fi
+        fi
+        sleep "$interval" & wait $! || break
+    done
+}
+
+cmd_bench_guard() {
+    local req_min="" req_max="" req_gov="" threshold_mc="$SGL_THERMAL_THRESHOLD_MC" interval=1
+    local dev avail cur_min cur_max new_min new_max cmd_pid rc=0 aborted=0
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --min)          need_arg "$@"; req_min=$2; shift 2 ;;
+            --max)          need_arg "$@"; req_max=$2; shift 2 ;;
+            --governor)     need_arg "$@"; req_gov=$2; shift 2 ;;
+            --threshold-mc) need_arg "$@"; threshold_mc=$2; shift 2 ;;
+            --interval)     need_arg "$@"; interval=$2; shift 2 ;;
+            --)             shift; break ;;
+            *) die "Unknown option for bench-guard: $1 (use -- before command)" ;;
+        esac
+    done
+    [ $# -gt 0 ] || die "Usage: sgl-gpu-oc-ctl bench-guard [--min F] [--max F] [--governor G] -- <cmd...>"
+    validate_threshold_mc "$threshold_mc"
+    threshold_mc=$((10#$threshold_mc))
+    is_uint "$interval" && [ "$((10#$interval))" -ge 1 ] || die "Interval must be integer >= 1s (got '$interval')"
+    interval=$((10#$interval))
+
+    dev=$(find_gpu_devfreq)
+    avail=$(read_trim "$dev/available_frequencies" || printf '')
+    cur_min=$(read_trim "$dev/min_freq" || printf '0')
+    cur_max=$(read_trim "$dev/max_freq" || printf '0')
+    is_uint "$cur_min" && cur_min=$((10#$cur_min)) || cur_min=0
+    is_uint "$cur_max" && cur_max=$((10#$cur_max)) || cur_max=0
+    new_min=$cur_min
+    new_max=$cur_max
+    [ -n "$req_min" ] && new_min=$(parse_freq_hz "$req_min" "$avail")
+    [ -n "$req_max" ] && new_max=$(parse_freq_hz "$req_max" "$avail")
+    [ "$new_min" -le "$new_max" ] || die "min_freq ($new_min Hz) cannot exceed max_freq ($new_max Hz)"
+    [ -n "$req_gov" ] && validate_governor "$dev" "$req_gov"
+
+    scan_thermals "$threshold_mc"
+    require_thermals
+    if [ -n "$THERMAL_TRIPS" ]; then
+        die "Thermal guard active (> $(format_temp_c "$threshold_mc")); refusing bench-guard:"$'\n'"$THERMAL_TRIPS"
+    fi
+
+    save_baseline "$dev"
+    [ -n "$req_gov" ] && { write_sysfs "$dev/governor" "$req_gov" || exit 1; }
+    apply_min_max "$dev" "$new_min" "$new_max" || exit 1
+    info "bench-guard active: min=${new_min} Hz, max=${new_max} Hz, guard=$(format_temp_c "$threshold_mc")"
+
+    "$@" &
+    cmd_pid=$!
+
+    trap 'kill "$cmd_pid" 2>/dev/null || true; thermal_abort "$dev" "bench-guard interrupted" >/dev/null 2>&1 || true; clear_state; exit 130' INT TERM
+
+    while kill -0 "$cmd_pid" 2>/dev/null; do
+        scan_thermals "$threshold_mc"
+        if [ "$THERMAL_SENSOR_COUNT" -le 0 ]; then
+            if [ "$aborted" -eq 0 ]; then
+                thermal_abort "$dev" "thermal sensors disappeared during bench-guard"
+                aborted=1
+            fi
+        elif [ -n "$THERMAL_TRIPS" ] && [ "$aborted" -eq 0 ]; then
+            thermal_abort "$dev" "bench-guard thermal trip > $(format_temp_c "$threshold_mc")"
+            aborted=1
+        fi
+        sleep "$interval"
+    done
+    wait "$cmd_pid" || rc=$?
+    if [ "$aborted" -eq 1 ]; then
+        clear_state
+    else
+        cmd_reset
+    fi
+    return "$rc"
+}
+
+usage() {
+    cat <<'EOF'
+Usage: sgl-gpu-oc-ctl <command> [options]
+
+Inspect and control Adreno X2-85 (44060000 / 3d00000.gpu) devfreq OPPs
+with automatic thermal abort watchdog.
+
+Commands:
+  status                                  Show devfreq limits, available OPPs, and GPU thermals
+  set [--min F] [--max F] [--governor G] [--watch] [--threshold-mc N] [--interval S]
+                                          Set validated devfreq min/max (Hz or e.g. 1700M) and/or governor
+  reset                                   Restore saved baseline or stock (<= 1350 MHz) devfreq limits
+  watchdog [--threshold-mc 95000] [--interval 1] [--once]
+                                          Auto-abort OC to <= 1350 MHz if any thermal_zone > 95 C
+  bench-guard [--min F] [--max F] [--governor G] [--threshold-mc N] [--interval S] -- <cmd...>
+                                          Run workload under guarded GPU limits; auto-abort & restore on exit
+
+Environment overrides:
+  SGL_SYSFS_ROOT            Sysfs mount root (default: /sys)
+  SGL_GPU_DEVFREQ           Explicit devfreq sysfs directory
+  SGL_STATE_DIR             Baseline state directory (default: /run/sgl-gpu-oc-ctl)
+  SGL_THERMAL_THRESHOLD_MC  Default abort threshold in mC (default: 95000)
+EOF
+}
+
+cmd=${1:-status}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+    status)      cmd_status "$@" ;;
+    set)         cmd_set "$@" ;;
+    reset|stock) cmd_reset "$@" ;;
+    watchdog)    cmd_watchdog "$@" ;;
+    bench-guard) cmd_bench_guard "$@" ;;
+    -h|--help|help) usage ;;
+    *) die "Unknown command '$cmd' (run 'sgl-gpu-oc-ctl --help')" ;;
+esac

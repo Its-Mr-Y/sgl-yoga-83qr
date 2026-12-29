@@ -1,0 +1,32 @@
+# Opt-in experimental performance & overclock lab kas overlay for the
+# Lenovo Yoga Slim 7x Gen 11 (83QR / Qualcomm X2E-80-100 Mahua).
+#
+# NOT wired into default kas/yoga-83qr*.yml builds. Layer explicitly onto an
+# existing profile with a colon separator, for example:
+#   kas build kas/yoga-83qr-luks-desktop.yml:kas/yoga-83qr-perf-lab.yml
+#   kas build kas/yoga-83qr-desktop.yml:kas/yoga-83qr-perf-lab.yml
+#
+# Keeps PREFERRED_PROVIDER_virtual/kernel = "linux-dummy" intact so SGL's
+# external-kernel rootfs checks remain valid. Supply the matching opt-in kernel
+# built with kernel/perf-overclock-lab.txt or yoga-83qr-perf-lab.cfg, and
+# apply hardware/overlays/yoga-83qr-*.dtso manually with fdtoverlay.
+header:
+  version: 14
+
+env:
+  SGL_PERF_LAB: "1"
+
+local_conf_header:
+  yoga_perf_lab: |
+    # Explicit opt-in marker and thermal guardrail bounds (<= 115 C critical).
+    # Enables meta-sgl-lenovo-glymur/recipes-kernel/linux/linux-yocto_%.bbappend
+    # for builds that override virtual/kernel to linux-yocto.
+    SGL_PERF_LAB = "1"
+    SGL_PERF_LAB_MAX_CRITICAL_MC = "115000"
+    SGL_PERF_LAB_THERMAL_THRESHOLD_MC = "95000"
+
+    # Provide taskset on graphical roots for sgl-cpu-turbo cluster0/cluster1 pinning
+    # without altering the minimal read-only sgl-yoga-system payload.
+    IMAGE_INSTALL:append:pn-sgl-yoga-desktop = " util-linux-taskset"
+    IMAGE_INSTALL:append:pn-sgl-yoga-wifi = " util-linux-taskset"
+    IMAGE_INSTALL:append:pn-sgl-yoga-luks-desktop = " util-linux-taskset"
