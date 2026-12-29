@@ -1,0 +1,10 @@
+# Opt-in Space Grade Linux Flight Computer Core profile for Lenovo Yoga Slim 7x Gen 11 (83QR).
+# Layers hardware telemetry supervisor and black-box pstore harvester onto the LUKS desktop target.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-luks-desktop.yml
+
+local_conf_header:
+  yoga_flight_computer: |
+    IMAGE_INSTALL:append = " sgl-flight-computer"

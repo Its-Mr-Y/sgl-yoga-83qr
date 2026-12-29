@@ -1,0 +1,18 @@
+[Unit]
+Description=Space Grade Linux Flight Computer Telemetry Supervisor (Non-Destructive Dry-Run)
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sgl-flight-cockpit --mode daemon --interval 5 --log-chain /var/lib/sgl-flight/flight-chain.jsonl --pmsg
+StateDirectory=sgl-flight
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sgl-flight
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

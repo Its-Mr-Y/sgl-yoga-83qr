@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Space Grade Linux — Flight Computer Hardware Telemetry & Crypto Overlay
+ * Target: Lenovo Yoga Slim 7x Gen 11 (83QR, Snapdragon X2 Elite X2E-80-100 Mahua)
+ * Base: Linux v7.4 Mahua-adapted glymur-lenovo-yoga-slim7x DTB
+ *
+ * Explicitly enables and asserts hardware availability for untapped silicon
+ * blocks already described in upstream v7.4 glymur.dtsi:
+ *  - Qualcomm Hardware Crypto Engine (&crypto @ 0x1dfa000) + &cryptobam DMA
+ *    for hardware-accelerated AES-XTS (LUKS2) / SHA / AEAD offload.
+ *  - Qualcomm True Random Number Generator (&rng @ 0x10c3000) for hardware entropy.
+ *  - ARM CoreSight System Trace Macrocell (&stm @ 0x10002000) for deterministic
+ *    hardware-timestamped flight-software event tracing.
+ *
+ * Safety invariants preserved:
+ *  - Hardware reference DTS (hardware/glymur-lenovo-yoga-slim7x.dts) untouched.
+ *  - TLMM GPIO 65 EC reset reservation (<65 1>) untouched.
+ *  - 12-core X2E-80-100 Mahua CPU/cluster/PMIC topology untouched.
+ *  - Zero regulator voltage or thermal critical trip modifications.
+ */
+/dts-v1/;
+/plugin/;
+
+&rng {
+	status = "okay";
+};
+
+&cryptobam {
+	status = "okay";
+};
+
+&crypto {
+	status = "okay";
+};
+
+&stm {
+	status = "okay";
+};
