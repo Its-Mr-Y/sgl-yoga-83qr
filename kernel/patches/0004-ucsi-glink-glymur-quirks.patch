@@ -1,0 +1,128 @@
+Subject: [PATCH 4/4] usb: typec: ucsi: glink: add Glymur quirks and PPM init diagnostics
+
+Update qcom,glymur-pmic-glink in pmic_glink_ucsi_of_quirks to use a
+Glymur-specific quirk mask (UCSI_DELAY_DEVICE_PDOS |
+UCSI_USB4_IMPLIES_USB) so partner PDO queries wait for PD negotiation
+and USB4-capable docks expose USB data when the SOCCP PPM omits the
+standard USB partner flag.
+
+Check the ucsi_register() return value in pmic_glink_ucsi_register(),
+retry transient timeouts/resets with bounded backoff while PD service is
+up, and log clear diagnostics on GLINK ack errors and PPM init
+retry/timeout instead of silently marking the interface registered.
+
+---
+ drivers/usb/typec/ucsi/ucsi_glink.c | 56 ++++++++++++++++++++++
+ 1 file changed, 51 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/usb/typec/ucsi/ucsi_glink.c b/drivers/usb/typec/ucsi/ucsi_glink.c
+--- a/drivers/usb/typec/ucsi/ucsi_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_glink.c
+@@ -4,6 +4,7 @@
+  * Copyright (c) 2023, Linaro Ltd
+  */
+ #include <linux/auxiliary_bus.h>
++#include <linux/delay.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of_device.h>
+@@ -15,6 +16,8 @@
+ #include "ucsi.h"
+ 
+ #define PMIC_GLINK_MAX_PORTS		3
++#define PMIC_GLINK_UCSI_INIT_RETRIES	3
++#define PMIC_GLINK_UCSI_RETRY_DELAY_MS	500
+ 
+ #define UCSI_BUF_V1_SIZE		(UCSI_MESSAGE_OUT + (UCSI_MESSAGE_OUT - UCSI_MESSAGE_IN))
+ #define UCSI_BUF_V2_SIZE		(UCSIv2_MESSAGE_OUT + (UCSIv2_MESSAGE_OUT - UCSI_MESSAGE_IN))
+@@ -278,8 +281,12 @@ static void pmic_glink_ucsi_read_ack(str
+ 		buf_len = len - sizeof(struct pmic_glink_hdr) - sizeof(u32);
+ 
+ 	memcpy(&ret_code, buf + buf_len, sizeof(u32));
+-	if (ret_code)
++	if (ret_code) {
++		dev_warn_ratelimited(ucsi->dev,
++				     "UCSI read failed with GLINK status %u\n",
++				     ret_code);
+ 		return;
++	}
+ 
+ 	memcpy(ucsi->read_buf, buf, buf_len);
+ 	complete(&ucsi->read_ack);
+@@ -289,8 +296,12 @@ static void pmic_glink_ucsi_write_ack(st
+ {
+ 	const struct ucsi_write_buf_resp_msg *resp = data;
+ 
+-	if (resp->ret_code)
++	if (resp->ret_code) {
++		dev_warn_ratelimited(ucsi->dev,
++				     "UCSI write failed with GLINK status %u\n",
++				     resp->ret_code);
+ 		return;
++	}
+ 
+ 	complete(&ucsi->write_ack);
+ }
+@@ -315,14 +326,48 @@ static void pmic_glink_ucsi_register(str
+ 	struct pmic_glink_ucsi *ucsi = container_of(work, struct pmic_glink_ucsi, register_work);
+ 	unsigned long flags;
+ 	bool pd_running;
++	int attempt, ret;
+ 
+ 	spin_lock_irqsave(&ucsi->state_lock, flags);
+ 	pd_running = ucsi->pd_running;
+ 	spin_unlock_irqrestore(&ucsi->state_lock, flags);
+ 
+ 	if (!ucsi->ucsi_registered && pd_running) {
+-		ucsi_register(ucsi->ucsi);
+-		ucsi->ucsi_registered = true;
++		for (attempt = 1; attempt <= PMIC_GLINK_UCSI_INIT_RETRIES; attempt++) {
++			ret = ucsi_register(ucsi->ucsi);
++			if (!ret) {
++				if (attempt > 1)
++					dev_info(ucsi->dev,
++						 "UCSI PPM init succeeded on attempt %d/%d\n",
++						 attempt, PMIC_GLINK_UCSI_INIT_RETRIES);
++				ucsi->ucsi_registered = true;
++				return;
++			}
++
++			if (ret != -ETIMEDOUT && ret != -EAGAIN && ret != -ECONNRESET) {
++				dev_err(ucsi->dev, "UCSI PPM init failed: %d\n", ret);
++				return;
++			}
++
++			if (attempt < PMIC_GLINK_UCSI_INIT_RETRIES) {
++				dev_warn(ucsi->dev,
++					 "UCSI PPM init retry %d/%d after error %d\n",
++					 attempt, PMIC_GLINK_UCSI_INIT_RETRIES, ret);
++				msleep(PMIC_GLINK_UCSI_RETRY_DELAY_MS);
++
++				spin_lock_irqsave(&ucsi->state_lock, flags);
++				pd_running = ucsi->pd_running;
++				spin_unlock_irqrestore(&ucsi->state_lock, flags);
++				if (!pd_running) {
++					dev_warn(ucsi->dev,
++						 "UCSI PPM init aborted: PD service down\n");
++					return;
++				}
++			}
++		}
++
++		dev_err(ucsi->dev, "UCSI PPM init timed out after %d attempts: %d\n",
++			PMIC_GLINK_UCSI_INIT_RETRIES, ret);
+ 	} else if (ucsi->ucsi_registered && !pd_running) {
+ 		ucsi_unregister(ucsi->ucsi);
+ 		ucsi->ucsi_registered = false;
+@@ -376,9 +421,10 @@ static unsigned long quirk_sc8180x = UCS
+ static unsigned long quirk_sc8280xp = UCSI_NO_PARTNER_PDOS | UCSI_DELAY_DEVICE_PDOS;
+ static unsigned long quirk_sm8450 = UCSI_DELAY_DEVICE_PDOS;
+ static unsigned long quirk_x1e80100 = UCSI_DELAY_DEVICE_PDOS | UCSI_USB4_IMPLIES_USB;
++static unsigned long quirk_glymur = UCSI_DELAY_DEVICE_PDOS | UCSI_USB4_IMPLIES_USB;
+ 
+ static const struct of_device_id pmic_glink_ucsi_of_quirks[] = {
+-	{ .compatible = "qcom,glymur-pmic-glink", .data = &quirk_sm8450, },
++	{ .compatible = "qcom,glymur-pmic-glink", .data = &quirk_glymur, },
+ 	{ .compatible = "qcom,kaanapali-pmic-glink", .data = &quirk_sm8450, },
+ 	{ .compatible = "qcom,qcm6490-pmic-glink", .data = &quirk_sc8280xp, },
+ 	{ .compatible = "qcom,sc8180x-pmic-glink", .data = &quirk_sc8180x, },
