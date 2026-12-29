@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Device tree overlay for Lenovo Yoga Slim 7x Gen 11 (83QR / Mahua):
+ * USB-C, eUSB2 repeater parent enablement, QMP PHY supply fixes, and
+ * DisplayPort Alt-Mode graph completion across all three Type-C ports.
+ *
+ * Targets the pinned Linux v7.4 Yoga Slim 7x / Mahua base DTB labels.
+ */
+/dts-v1/;
+/plugin/;
+
+/*
+ * Enable SMB2370 PMIC@b on SPMI2 so its child eUSB2 repeater
+ * (&smb2370_l_e2_eusb2_repeater) probes and unblocks &usb_2_hsphy / &usb_2.
+ */
+&smb2370_l_e2 {
+	status = "okay";
+};
+
+/*
+ * Port 0 (left side, display-adjacent): USB_0 + QMP combo PHY + DP0
+ */
+&usb_0 {
+	snps,resume-hs-terminations;
+	usb-role-switch;
+	status = "okay";
+};
+
+&usb_0_dwc3_hs {
+	remote-endpoint = <&pmic_glink_hs_in>;
+};
+
+&usb_0_dwc3_ss {
+	remote-endpoint = <&usb_0_qmpphy_usb_ss_in>;
+};
+
+&usb_0_qmpphy {
+	/* Correct v7.4 swapped 0.9 V PHY and 1.2 V PLL rails */
+	vdda-phy-supply = <&vreg_l3f_e0>;
+	vdda-pll-supply = <&vreg_l4h_e0>;
+	refgen-supply = <&vreg_l2f_e0>;
+
+	mode-switch;
+	orientation-switch;
+	status = "okay";
+};
+
+&usb_0_qmpphy_out {
+	remote-endpoint = <&pmic_glink_ss_in>;
+};
+
+&usb_0_qmpphy_usb_ss_in {
+	remote-endpoint = <&usb_0_dwc3_ss>;
+};
+
+/* Exact v7.4 glymur.dtsi label for usb_0_qmpphy port@2 endpoint */
+&usb_dp_qmpphy_dp_in {
+	remote-endpoint = <&mdss_dp0_out>;
+};
+
+&mdss_dp0 {
+	status = "okay";
+};
+
+&mdss_dp0_out {
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+	remote-endpoint = <&usb_dp_qmpphy_dp_in>;
+};
+
+/*
+ * Port 1 (left side, user-adjacent): USB_1 + QMP combo PHY + DP1
+ */
+&usb_1 {
+	snps,resume-hs-terminations;
+	usb-role-switch;
+	status = "okay";
+};
+
+&usb_1_dwc3_hs {
+	remote-endpoint = <&pmic_glink_hs_in1>;
+};
+
+&usb_1_dwc3_ss {
+	remote-endpoint = <&usb_1_qmpphy_usb_ss_in>;
+};
+
+&usb_1_qmpphy {
+	/* Correct v7.4 swapped 0.9 V PHY and 1.2 V PLL rails */
+	vdda-phy-supply = <&vreg_l1h_e0>;
+	vdda-pll-supply = <&vreg_l4h_e0>;
+	refgen-supply = <&vreg_l2f_e0>;
+
+	mode-switch;
+	orientation-switch;
+	status = "okay";
+};
+
+&usb_1_qmpphy_out {
+	remote-endpoint = <&pmic_glink_ss_in1>;
+};
+
+&usb_1_qmpphy_usb_ss_in {
+	remote-endpoint = <&usb_1_dwc3_ss>;
+};
+
+&usb_1_qmpphy_dp_in {
+	remote-endpoint = <&mdss_dp1_out>;
+};
+
+&mdss_dp1 {
+	status = "okay";
+};
+
+&mdss_dp1_out {
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+	remote-endpoint = <&usb_1_qmpphy_dp_in>;
+};
+
+/*
+ * Port 2 (right side): USB_2 + QMP combo PHY + DP2
+ */
+&usb_2 {
+	snps,resume-hs-terminations;
+	usb-role-switch;
+	status = "okay";
+};
+
+&usb_2_dwc3_hs {
+	remote-endpoint = <&pmic_glink_hs_in2>;
+};
+
+&usb_2_dwc3_ss {
+	remote-endpoint = <&usb_2_qmpphy_usb_ss_in>;
+};
+
+&usb_2_qmpphy {
+	/* Correct v7.4 swapped 0.9 V PHY / 1.2 V PLL rails and 1.2 V refgen */
+	vdda-phy-supply = <&vreg_l4c_e1>;
+	vdda-pll-supply = <&vreg_l4f_e1>;
+	refgen-supply = <&vreg_l4f_e1>;
+
+	mode-switch;
+	orientation-switch;
+	status = "okay";
+};
+
+&usb_2_qmpphy_out {
+	remote-endpoint = <&pmic_glink_ss_in2>;
+};
+
+&usb_2_qmpphy_usb_ss_in {
+	remote-endpoint = <&usb_2_dwc3_ss>;
+};
+
+&usb_2_qmpphy_dp_in {
+	remote-endpoint = <&mdss_dp2_out>;
+};
+
+&mdss_dp2 {
+	status = "okay";
+};
+
+&mdss_dp2_out {
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+	remote-endpoint = <&usb_2_qmpphy_dp_in>;
+};

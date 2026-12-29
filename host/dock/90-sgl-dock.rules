@@ -1,0 +1,9 @@
+# Reconcile XFCE/xrandr displays on DisplayPort / USB-C dock hotplug while
+# ensuring the internal eDP panel is restored if external monitors disconnect.
+# Dispatch asynchronously via systemd so udevd finishes broadcasting the event
+# to Xorg before xrandr queries connector state and udev workers never block.
+ACTION=="change", SUBSYSTEM=="drm", ENV{HOTPLUG}=="1", RUN+="/usr/bin/systemctl --no-block start sgl-dock-display.service"
+
+# Safety net: re-verify internal eDP if a Type-C partner (dock/cable) is
+# removed without generating a clean DRM hotplug event.
+ACTION=="remove", SUBSYSTEM=="typec", ENV{DEVTYPE}=="typec_partner", RUN+="/usr/bin/systemctl --no-block start sgl-dock-display.service"

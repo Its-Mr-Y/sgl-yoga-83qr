@@ -1,0 +1,475 @@
+#!/bin/sh
+# Manage XFCE/xrandr multi-monitor layouts on USB-C DP Alt-Mode and dock hotplug.
+# Preserves internal eDP panel safety whenever external DisplayPort disconnects.
+set -u
+
+XRANDR=${SGL_DOCK_XRANDR:-xrandr}
+DOCK_USER=${SGL_DOCK_USER:-yoga}
+DEFAULT_POLICY=${SGL_DOCK_POLICY:-extend}
+EXTEND_DIR=${SGL_DOCK_EXTEND_DIR:-right-of}
+INTERNAL_OVERRIDE=${SGL_DOCK_INTERNAL:-}
+UDEV_MODE=0
+LOCK_DIR=
+
+usage() {
+    cat <<'EOF'
+Usage: sgl-dock-display [--udev] [apply|extend|mirror|external|internal|status|--help]
+
+Manage multi-monitor layouts via xrandr while keeping the internal eDP panel
+safe if an external DisplayPort monitor or dock disconnects.
+
+Commands:
+  apply     Apply SGL_DOCK_POLICY (default: extend), or internal if unplugged
+  extend    Keep internal eDP primary and extend connected externals
+  mirror    Clone internal eDP onto connected externals
+  external  Use external displays only when connected; fall back to eDP
+  internal  Enable internal eDP only and disable external outputs
+  status    Print detected outputs and exit without changing displays
+
+Environment overrides:
+  SGL_DOCK_POLICY       Default layout policy for apply (extend|mirror|external|internal)
+  SGL_DOCK_EXTEND_DIR   Placement direction (right-of|left-of|above|below)
+  SGL_DOCK_INTERNAL     Internal output name override (auto-detects eDP*)
+  SGL_DOCK_DISPLAY      X11 DISPLAY override
+  SGL_DOCK_XAUTHORITY   XAUTHORITY path override
+  SGL_DOCK_USER         Desktop username when invoked from udev (default: yoga)
+  SGL_DOCK_XRANDR       xrandr binary override (for testing)
+EOF
+}
+
+log() {
+    printf 'sgl-dock-display: %s\n' "$*" >&2
+    if [ "${SGL_DOCK_NO_SYSLOG:-0}" != "1" ] && command -v logger >/dev/null 2>&1; then
+        logger -t sgl-dock-display "$*" 2>/dev/null || :
+    fi
+}
+
+cleanup() {
+    if [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ]; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || :
+    fi
+}
+
+pid_alive() {
+    if [ -d /proc ]; then
+        [ -d "/proc/$1" ]
+    else
+        kill -0 "$1" 2>/dev/null
+    fi
+}
+
+acquire_lock() {
+    dock_uid=$(id -u "$DOCK_USER" 2>/dev/null || printf '')
+    if [ -n "${SGL_DOCK_LOCK:-}" ]; then
+        LOCK_DIR=$SGL_DOCK_LOCK
+    elif [ -n "$dock_uid" ] && [ -d "/run/user/$dock_uid" ] && [ -w "/run/user/$dock_uid" ]; then
+        LOCK_DIR="/run/user/$dock_uid/sgl-dock-display.lock"
+    elif [ -d /run/sgl-dock-display ] && [ -w /run/sgl-dock-display ]; then
+        LOCK_DIR=/run/sgl-dock-display/lock
+    elif [ -d /run ] && [ -w /run ]; then
+        if [ -n "$dock_uid" ] && mkdir -m 0755 /run/sgl-dock-display 2>/dev/null; then
+            chown "$dock_uid" /run/sgl-dock-display 2>/dev/null || :
+        fi
+        if [ -d /run/sgl-dock-display ] && [ -w /run/sgl-dock-display ]; then
+            LOCK_DIR=/run/sgl-dock-display/lock
+        else
+            LOCK_DIR=/run/sgl-dock-display.lock
+        fi
+    else
+        LOCK_DIR="/tmp/sgl-dock-display-${dock_uid:-$(id -u)}.lock"
+    fi
+
+    tries=0
+    while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+        if [ -f "$LOCK_DIR/pid" ]; then
+            old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || printf '')
+            if [ -n "$old_pid" ] && ! pid_alive "$old_pid"; then
+                rm -rf "$LOCK_DIR" 2>/dev/null || :
+                continue
+            fi
+        fi
+        tries=$((tries + 1))
+        if [ "$tries" -ge 10 ]; then
+            LOCK_DIR=
+            if [ "$UDEV_MODE" = "1" ]; then
+                return 1
+            fi
+            log "Timed out waiting for another sgl-dock-display run"
+            exit 1
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || :
+    if [ "$(id -u)" = "0" ] && [ -n "$dock_uid" ]; then
+        chown "$dock_uid" "$LOCK_DIR" "$LOCK_DIR/pid" 2>/dev/null || :
+    fi
+    trap cleanup EXIT INT TERM
+    return 0
+}
+
+setup_x11() {
+    if [ -n "${SGL_DOCK_DISPLAY:-}" ]; then
+        DISPLAY=$SGL_DOCK_DISPLAY
+    elif [ -z "${DISPLAY:-}" ]; then
+        DISPLAY=:0
+        for sock in /tmp/.X11-unix/X*; do
+            [ -S "$sock" ] || continue
+            DISPLAY=":${sock##*/X}"
+            break
+        done
+    fi
+    export DISPLAY
+
+    if [ -n "${SGL_DOCK_XAUTHORITY:-}" ]; then
+        XAUTHORITY=$SGL_DOCK_XAUTHORITY
+        export XAUTHORITY
+    elif [ -z "${XAUTHORITY:-}" ]; then
+        dock_uid=$(id -u "$DOCK_USER" 2>/dev/null || printf '')
+        for cand in \
+            "/home/$DOCK_USER/.Xauthority" \
+            "/var/run/lxdm/lxdm-${DISPLAY}.auth" \
+            "/run/lxdm/lxdm-${DISPLAY}.auth" \
+            ${dock_uid:+"/run/user/$dock_uid/.Xauthority"} \
+            ${dock_uid:+"/run/user/$dock_uid/gdm/Xauthority"}
+        do
+            if [ -r "$cand" ] && [ -f "$cand" ]; then
+                XAUTHORITY=$cand
+                export XAUTHORITY
+                break
+            fi
+        done
+    fi
+}
+
+parse_outputs() {
+    printf '%s\n' "$1" | awk '
+        /^[A-Za-z0-9_.-]+ (connected|disconnected)/ {
+            if (name != "") {
+                printf "%s|%s|%d|%d\n", name, state, active, primary
+            }
+            name = $1
+            state = $2
+            primary = ($3 == "primary") ? 1 : 0
+            active = ($0 ~ /[0-9]+x[0-9]+\+[0-9]+\+[0-9]+/) ? 1 : 0
+            next
+        }
+        name != "" && /^[[:space:]]+[0-9]+x[0-9]+/ {
+            if ($0 ~ /\*/) {
+                active = 1
+            }
+        }
+        END {
+            if (name != "") {
+                printf "%s|%s|%d|%d\n", name, state, active, primary
+            }
+        }
+    '
+}
+
+run_xrandr() {
+    "$XRANDR" "$@"
+}
+
+force_internal_safe() {
+    # Rescue the internal panel: clear any stale disconnected CRTCs and
+    # force internal eDP on as primary.
+    [ -n "$INTERNAL" ] || return 1
+    set -- --output "$INTERNAL" --auto --primary
+    for out in $STALE_ACTIVE; do
+        set -- "$@" --output "$out" --off
+    done
+    if run_xrandr "$@" 2>/dev/null; then
+        return 0
+    fi
+    if [ -n "$STALE_ACTIVE" ]; then
+        set --
+        for out in $STALE_ACTIVE; do
+            set -- "$@" --output "$out" --off
+        done
+        run_xrandr "$@" 2>/dev/null || :
+    fi
+    run_xrandr --output "$INTERNAL" --auto --primary
+}
+
+apply_internal_only() {
+    if [ -z "$INTERNAL" ]; then
+        log "No internal panel output found"
+        return 1
+    fi
+    set -- --output "$INTERNAL" --auto --primary
+    for out in $ALL_EXTERNALS; do
+        set -- "$@" --output "$out" --off
+    done
+    if ! run_xrandr "$@"; then
+        log "Combined internal-only xrandr failed; rescuing $INTERNAL"
+        force_internal_safe
+        return $?
+    fi
+    log "Active layout: internal ($INTERNAL)"
+    return 0
+}
+
+apply_extend() {
+    if [ -z "$INTERNAL" ]; then
+        prev=
+        set --
+        for out in $EXT_CONNECTED; do
+            if [ -z "$prev" ]; then
+                set -- "$@" --output "$out" --auto --primary
+            else
+                set -- "$@" --output "$out" --auto "--$EXTEND_DIR" "$prev"
+            fi
+            prev=$out
+        done
+        for out in $STALE_ACTIVE; do
+            set -- "$@" --output "$out" --off
+        done
+        [ $# -gt 0 ] && run_xrandr "$@"
+        return $?
+    fi
+
+    set -- --output "$INTERNAL" --auto --primary
+    prev=$INTERNAL
+    for out in $EXT_CONNECTED; do
+        set -- "$@" --output "$out" --auto "--$EXTEND_DIR" "$prev"
+        prev=$out
+    done
+    for out in $STALE_ACTIVE; do
+        set -- "$@" --output "$out" --off
+    done
+    if run_xrandr "$@"; then
+        log "Active layout: extend ($INTERNAL + $EXT_CONNECTED)"
+        return 0
+    fi
+
+    log "Extend command failed; disabling stale outputs and adding displays incrementally"
+    if ! force_internal_safe; then
+        return 1
+    fi
+    prev=$INTERNAL
+    for out in $EXT_CONNECTED; do
+        if run_xrandr --output "$out" --auto "--$EXTEND_DIR" "$prev"; then
+            prev=$out
+        else
+            log "Warning: failed to enable external output $out; keeping $INTERNAL safe"
+        fi
+    done
+    return 0
+}
+
+apply_mirror() {
+    if [ -z "$INTERNAL" ]; then
+        apply_extend
+        return $?
+    fi
+    set -- --output "$INTERNAL" --auto --primary
+    for out in $EXT_CONNECTED; do
+        set -- "$@" --output "$out" --same-as "$INTERNAL" --auto
+    done
+    for out in $STALE_ACTIVE; do
+        set -- "$@" --output "$out" --off
+    done
+    if run_xrandr "$@"; then
+        log "Active layout: mirror ($INTERNAL == $EXT_CONNECTED)"
+        return 0
+    fi
+    log "Mirror command failed; falling back to internal ($INTERNAL)"
+    force_internal_safe
+}
+
+apply_external_only() {
+    if [ -z "$EXT_CONNECTED" ]; then
+        log "No external outputs connected; falling back to internal ($INTERNAL)"
+        apply_internal_only
+        return $?
+    fi
+
+    # Enable external outputs BEFORE turning internal off so a failed link
+    # training or CRTC mismatch never leaves the user with a black screen.
+    prev=
+    set --
+    for out in $EXT_CONNECTED; do
+        if [ -z "$prev" ]; then
+            set -- "$@" --output "$out" --auto --primary
+        else
+            set -- "$@" --output "$out" --auto "--$EXTEND_DIR" "$prev"
+        fi
+        prev=$out
+    done
+    for out in $STALE_ACTIVE; do
+        set -- "$@" --output "$out" --off
+    done
+    if ! run_xrandr "$@"; then
+        log "External-only activation failed; keeping internal ($INTERNAL) active"
+        force_internal_safe
+        return 1
+    fi
+
+    if [ -n "$INTERNAL" ]; then
+        if ! run_xrandr --output "$INTERNAL" --off; then
+            log "Failed to disable $INTERNAL cleanly; keeping internal active"
+            force_internal_safe
+            return 1
+        fi
+    fi
+    log "Active layout: external ($EXT_CONNECTED)"
+    return 0
+}
+
+print_status() {
+    printf 'display=%s\n' "${DISPLAY:-unset}"
+    printf 'internal=%s\n' "${INTERNAL:-none}"
+    printf 'policy=%s\n' "$POLICY"
+    for entry in $PARSED; do
+        IFS='|' read -r name state active primary <<EOF
+$entry
+EOF
+        role=external
+        [ "$name" = "$INTERNAL" ] && role=internal
+        printf 'output=%s role=%s state=%s active=%s primary=%s\n' \
+            "$name" "$role" "$state" "$active" "$primary"
+    done
+}
+
+ACTION=apply
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --udev)
+            UDEV_MODE=1
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        apply|extend|mirror|external|internal|status)
+            ACTION=$1
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+case "$EXTEND_DIR" in
+    right-of|left-of|above|below) ;;
+    *)
+        log "Invalid SGL_DOCK_EXTEND_DIR '$EXTEND_DIR'; using right-of"
+        EXTEND_DIR=right-of
+        ;;
+esac
+
+POLICY=$ACTION
+if [ "$ACTION" = "apply" ]; then
+    POLICY=$DEFAULT_POLICY
+fi
+
+setup_x11
+
+if ! command -v "$XRANDR" >/dev/null 2>&1 && [ ! -x "$XRANDR" ]; then
+    if [ "$UDEV_MODE" = "1" ]; then
+        log "xrandr not found; skipping udev hotplug"
+        exit 0
+    fi
+    log "xrandr command not found: $XRANDR"
+    exit 1
+fi
+
+if [ "$ACTION" != "status" ]; then
+    if ! acquire_lock; then
+        log "Another hotplug update is active; skipping duplicate udev event"
+        exit 0
+    fi
+fi
+
+if ! QUERY_OUT=$(run_xrandr --query 2>&1); then
+    if [ "$UDEV_MODE" = "1" ]; then
+        log "X display ${DISPLAY:-unset} unavailable during udev event; skipping"
+        exit 0
+    fi
+    log "Failed to query X display ${DISPLAY:-unset}: $QUERY_OUT"
+    exit 1
+fi
+
+PARSED=$(parse_outputs "$QUERY_OUT")
+if [ -z "$PARSED" ]; then
+    log "No xrandr outputs detected"
+    exit 1
+fi
+
+INTERNAL=
+if [ -n "$INTERNAL_OVERRIDE" ]; then
+    for entry in $PARSED; do
+        IFS='|' read -r name _ _ _ <<EOF
+$entry
+EOF
+        if [ "$name" = "$INTERNAL_OVERRIDE" ]; then
+            INTERNAL=$name
+            break
+        fi
+    done
+fi
+
+if [ -z "$INTERNAL" ]; then
+    for pattern in 'eDP*' 'edp*' 'LVDS*' 'DSI*'; do
+        for entry in $PARSED; do
+            IFS='|' read -r name _ _ _ <<EOF
+$entry
+EOF
+            case "$name" in
+                $pattern)
+                    INTERNAL=$name
+                    break 2
+                    ;;
+            esac
+        done
+    done
+fi
+
+EXT_CONNECTED=
+STALE_ACTIVE=
+ALL_EXTERNALS=
+for entry in $PARSED; do
+    IFS='|' read -r name state active _ <<EOF
+$entry
+EOF
+    [ "$name" = "$INTERNAL" ] && continue
+    ALL_EXTERNALS="$ALL_EXTERNALS $name"
+    if [ "$state" = "connected" ]; then
+        EXT_CONNECTED="$EXT_CONNECTED $name"
+    elif [ "$active" = "1" ]; then
+        STALE_ACTIVE="$STALE_ACTIVE $name"
+    fi
+done
+EXT_CONNECTED=${EXT_CONNECTED# }
+STALE_ACTIVE=${STALE_ACTIVE# }
+ALL_EXTERNALS=${ALL_EXTERNALS# }
+
+if [ "$ACTION" = "status" ]; then
+    print_status
+    exit 0
+fi
+
+# Safety invariant: whenever no external displays are connected, always ensure
+# the internal eDP panel is active and primary, and power off stale CRTCs.
+if [ -z "$EXT_CONNECTED" ]; then
+    if [ -n "$INTERNAL" ]; then
+        apply_internal_only
+        exit $?
+    fi
+    log "No connected displays found"
+    exit 1
+fi
+
+case "$POLICY" in
+    extend)   apply_extend ;;
+    mirror)   apply_mirror ;;
+    external) apply_external_only ;;
+    internal) apply_internal_only ;;
+    *)
+        log "Unknown policy '$POLICY'; using extend"
+        apply_extend
+        ;;
+esac

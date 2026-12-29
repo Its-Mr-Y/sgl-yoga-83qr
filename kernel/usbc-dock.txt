@@ -1,0 +1,98 @@
+# Built-in Kconfig symbols for USB-C, UCSI, DisplayPort Alt-Mode, and USB-C dock
+# Ethernet/audio support on the Lenovo Yoga Slim 7x Gen 11 (83QR / Glymur).
+# Consumed by scripts/hw-kernel.py alongside kernel/hardware.txt.
+#
+# Policy constraints (kernel/disabled-symbols.txt, scripts/hw-kernel.py):
+# - Built-in only (CONFIG_MODULES=n); all symbols resolve to =y.
+# - CONFIG_USB_DWC3_HOST=y is kept; USB_DWC3_DUAL_ROLE, USB_DWC3_GADGET, and
+#   USB_GADGET remain disabled. USB_ROLE_SWITCH is enabled independently for UCSI.
+# - CONFIG_PCI is disabled in the v1 baseline (kernel/disabled-symbols.txt) and
+#   enabled in scripts/install-kernel.py / scripts/hw-kernel.py only for NVMe
+#   and WCN7850 Wi-Fi; CONFIG_USB4 remains explicitly disabled in OFF so USB4
+#   docks fall back to USB 3.2 + DisplayPort Alt-Mode via UCSI_USB4_IMPLIES_USB.
+
+# Built-in kernel config diagnostics
+IKCONFIG
+IKCONFIG_PROC
+
+# SOCCP / PMIC GLINK transport for UCSI and Power Delivery
+REMOTEPROC
+QCOM_Q6V5_PAS
+QCOM_MDT_LOADER
+QCOM_PDR_HELPERS
+RPMSG
+RPMSG_QCOM_GLINK
+RPMSG_QCOM_GLINK_SMEM
+QCOM_PD_MAPPER
+QCOM_PMIC_GLINK
+BATTERY_QCOM_BATTMGR
+
+# USB Host, DWC3, Role Switch, and Type-C / eUSB2 / QMP Combo PHYs
+USB_SUPPORT
+USB
+USB_XHCI_HCD
+USB_XHCI_PLATFORM
+USB_DWC3
+USB_DWC3_QCOM
+USB_DWC3_HOST
+USB_ROLE_SWITCH
+GENERIC_PHY
+PHY_QCOM_QMP
+PHY_QCOM_QMP_COMBO
+PHY_QCOM_QMP_USB
+PHY_QCOM_M31_EUSB
+PHY_QCOM_EUSB2_REPEATER
+
+# USB Type-C, UCSI PMIC GLINK, and DisplayPort Alt-Mode
+TYPEC
+TYPEC_UCSI
+UCSI_PMIC_GLINK
+TYPEC_DP_ALTMODE
+REGULATOR
+REGULATOR_QCOM_RPMH
+
+# DisplayPort / Multi-Display DRM Stack and DP AUX Diagnostics
+CLK_GLYMUR_DISPCC
+CLK_GLYMUR_GPUCC
+PHY_QCOM_EDP
+QCOM_LLCC
+QCOM_OCMEM
+BACKLIGHT_CLASS_DEVICE
+DRM
+DRM_MSM
+DRM_MSM_DP
+DRM_DISPLAY_HELPER
+DRM_DISPLAY_DP_HELPER
+DRM_DISPLAY_DP_AUX_BUS
+DRM_DISPLAY_DP_AUX_CHARDEV
+DRM_DISPLAY_HDMI_AUDIO_HELPER
+DRM_FBDEV_EMULATION
+DRM_CLIENT_DEFAULT_FBDEV
+
+# Dock Networking (Dell WD19 RTL8153, ASIX AX88179, CDC ECM/NCM)
+NET
+INET
+PACKET
+NETDEVICES
+MII
+PHYLIB
+REALTEK_PHY
+NET_VENDOR_REALTEK
+USB_NET_DRIVERS
+USB_USBNET
+USB_RTL8152
+USB_NET_CDCETHER
+USB_NET_CDC_NCM
+USB_NET_AX88179_178A
+
+# Dock USB Audio, DisplayPort Audio, and Dock HID Controls
+SOUND
+SND
+SND_USB
+SND_USB_AUDIO
+SND_SOC
+SND_SOC_HDMI_CODEC
+HID_SUPPORT
+HID
+HID_GENERIC
+USB_HID
