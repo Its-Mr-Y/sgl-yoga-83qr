@@ -1,0 +1,278 @@
+#!/bin/sh
+# BlueZ enablement, WCN7850 QCA firmware hygiene, and pairing smoke-test helper
+# for Lenovo Yoga Slim 7x Gen 11 (83QR) running Space Grade Linux.
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+QCA_FILES="hmtbtfw20.tlv hmtnv20.bin hmtnv20.b10f hmtnv20.b112 hmtnv20.b201 hmtnv20.b202 LICENSE.qcom NOTICE.qca"
+
+usage() {
+    cat <<'EOF'
+Usage: sgl-bt-setup <command> [args]
+
+Commands:
+  status            Show Bluetooth controller, QCA firmware, and BlueZ service status
+  enable            Unblock rfkill, verify QCA firmware, enable/start bluetooth.service,
+                    and power on hci0
+  smoke [SECS]      Run non-destructive BlueZ power + bounded discovery smoke test
+                    (default scan window: 10 seconds)
+  scan [SECS]       Run a bounded scan and list discovered device count/entries
+  pair <MAC>        Pair, trust, and connect to a Bluetooth device via bluetoothctl
+  reload-fw         Verify /usr/lib/firmware/qca presence and cycle HCI power cleanly
+  stage-qca <DIR>   Copy pinned WCN7850 QCA firmware files from <DIR> into
+                    /usr/lib/firmware/qca (0644, root-owned)
+  help              Show this help message
+EOF
+}
+
+die() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+require_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        die "This command must be run as root (try sudo or root shell)."
+    fi
+}
+
+find_fw_root() {
+    for d in /usr/lib/firmware /lib/firmware; do
+        if [ -d "$d" ]; then
+            echo "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+check_qca_fw() {
+    fw_root=$(find_fw_root || echo "")
+    [ -n "$fw_root" ] || { echo "No /usr/lib/firmware directory found"; return 1; }
+    missing=""
+    for f in $QCA_FILES; do
+        [ -r "$fw_root/qca/$f" ] || missing="$missing $f"
+    done
+    if [ -n "$missing" ]; then
+        echo "Missing in $fw_root/qca:${missing}"
+        return 1
+    fi
+    return 0
+}
+
+check_bluez_installed() {
+    if ! command -v bluetoothctl >/dev/null 2>&1; then
+        echo "bluetoothctl not found in PATH."
+        return 1
+    fi
+    if ! command -v bluetoothd >/dev/null 2>&1 && \
+       [ ! -x /usr/libexec/bluetooth/bluetoothd ] && \
+       [ ! -x /usr/sbin/bluetoothd ]; then
+        echo "bluetoothd daemon binary not found."
+        return 1
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        if ! systemctl cat bluetooth.service >/dev/null 2>&1; then
+            echo "bluetooth.service systemd unit not installed."
+            return 1
+        fi
+    fi
+    return 0
+}
+
+have_hci0() {
+    [ -d /sys/class/bluetooth/hci0 ]
+}
+
+run_timeout() {
+    secs=$1
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$secs" "$@"
+    else
+        "$@"
+    fi
+}
+
+cmd_status() {
+    echo "=== SGL Yoga 83QR Bluetooth Status ==="
+    if have_hci0; then
+        echo "Controller: /sys/class/bluetooth/hci0 present"
+    else
+        echo "Controller: hci0 NOT present"
+    fi
+
+    if command -v rfkill >/dev/null 2>&1; then
+        rfkill list bluetooth 2>/dev/null || true
+    fi
+
+    if fw_msg=$(check_qca_fw); then
+        echo "Rootfs QCA firmware: OK"
+    else
+        echo "Rootfs QCA firmware: INCOMPLETE ($fw_msg)"
+    fi
+
+    if bz_msg=$(check_bluez_installed); then
+        echo "Native BlueZ stack: installed"
+    else
+        echo "Native BlueZ stack: MISSING ($bz_msg)"
+    fi
+
+    if command -v systemctl >/dev/null 2>&1; then
+        active=$(systemctl is-active bluetooth.service 2>/dev/null | head -n 1)
+        [ -n "$active" ] || active=inactive
+        enabled=$(systemctl is-enabled bluetooth.service 2>/dev/null | head -n 1)
+        [ -n "$enabled" ] || enabled=disabled
+        echo "bluetooth.service: active=$active enabled=$enabled"
+    fi
+
+    if command -v bluetoothctl >/dev/null 2>&1 && systemctl is-active --quiet bluetooth.service 2>/dev/null; then
+        bluetoothctl show 2>/dev/null | grep -E '^(Controller|	Name:|	Powered:|	Discoverable:|	Pairable:|	Discovering:)' \
+            | sed 's/^Controller [^ ]*/Controller [redacted]/' || true
+    fi
+}
+
+cmd_enable() {
+    require_root
+    check_bluez_installed || die "Native BlueZ is required in the SGL rootfs (bluez5 + bluetooth.service)."
+
+    if ! fw_msg=$(check_qca_fw); then
+        echo "WARNING: $fw_msg" >&2
+        echo "WARNING: hci_qca reloads firmware from /usr/lib/firmware/qca after switch_root." >&2
+        echo "WARNING: Run 'sgl-bt-setup stage-qca <dir>' if firmware reload fails." >&2
+    fi
+
+    if command -v rfkill >/dev/null 2>&1; then
+        rfkill unblock bluetooth || true
+    fi
+
+    mkdir -p /var/lib/bluetooth
+    chmod 0700 /var/lib/bluetooth
+
+    systemctl daemon-reload
+    systemctl enable --now bluetooth.service || die "Failed to start bluetooth.service"
+
+    tries=0
+    while [ "$tries" -lt 10 ]; do
+        if have_hci0 && bluetoothctl list 2>/dev/null | grep -q '^Controller '; then
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    have_hci0 || die "hci0 did not appear after starting bluetooth.service"
+    bluetoothctl power on || die "Failed to power on Bluetooth adapter via bluetoothctl"
+    echo "Bluetooth enabled and hci0 powered on."
+}
+
+cmd_smoke() {
+    secs=${1:-10}
+    case "$secs" in
+        ''|*[!0-9]*) die "Scan duration must be an integer number of seconds" ;;
+    esac
+    [ "$secs" -ge 3 ] && [ "$secs" -le 60 ] || die "Scan duration must be between 3 and 60 seconds"
+
+    check_bluez_installed || die "Native BlueZ is required in the SGL rootfs."
+    have_hci0 || die "hci0 controller not found."
+    systemctl is-active --quiet bluetooth.service || die "bluetooth.service is not active (run 'sgl-bt-setup enable' as root)."
+
+    if ! check_qca_fw >/dev/null; then
+        echo "WARN: /usr/lib/firmware/qca is incomplete; post-boot firmware reloads may fail." >&2
+    fi
+
+    powered=$(bluetoothctl show 2>/dev/null | awk '/Powered:/ {print $2; exit}')
+    if [ "$powered" != "yes" ]; then
+        if [ "$(id -u)" -eq 0 ]; then
+            bluetoothctl power on || die "Failed to power on hci0"
+        else
+            die "hci0 is powered off (run 'sgl-bt-setup enable' as root)."
+        fi
+    fi
+
+    echo "Running ${secs}s BlueZ discovery smoke test on hci0..."
+    if ! run_timeout $((secs + 5)) bluetoothctl --timeout "$secs" scan on >/dev/null 2>&1; then
+        # Retry with basic timeout wrapper if --timeout is unavailable
+        run_timeout "$secs" bluetoothctl scan on >/dev/null 2>&1 || true
+    fi
+    bluetoothctl scan off >/dev/null 2>&1 || true
+
+    count=$(bluetoothctl devices 2>/dev/null | grep -c '^Device ' || true)
+    echo "Smoke test completed: bluetooth.service=active, hci0=powered, discovered_devices=$count"
+    if [ "$count" -eq 0 ]; then
+        echo "Note: 0 devices seen in ${secs}s (ensure a nearby device is discoverable/advertising)."
+    fi
+}
+
+cmd_scan() {
+    secs=${1:-10}
+    cmd_smoke "$secs"
+    bluetoothctl devices 2>/dev/null || true
+}
+
+cmd_pair() {
+    mac=${1:-}
+    [ -n "$mac" ] || die "Usage: sgl-bt-setup pair <XX:XX:XX:XX:XX:XX>"
+    printf '%s' "$mac" | grep -qiE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || die "Invalid Bluetooth MAC address: $mac"
+
+    check_bluez_installed || die "Native BlueZ is required."
+    systemctl is-active --quiet bluetooth.service || die "bluetooth.service is not active."
+
+    echo "Pairing, trusting, and connecting $mac ..."
+    bluetoothctl --timeout 20 pair "$mac" || die "Pairing failed for $mac"
+    bluetoothctl trust "$mac" || die "Trust failed for $mac"
+    bluetoothctl connect "$mac" || die "Connect failed for $mac"
+    echo "Paired and connected $mac."
+}
+
+cmd_reload_fw() {
+    require_root
+    check_qca_fw || die "Refusing firmware cycle: $(check_qca_fw)"
+    have_hci0 || die "hci0 not present."
+
+    if command -v bluetoothctl >/dev/null 2>&1 && systemctl is-active --quiet bluetooth.service 2>/dev/null; then
+        bluetoothctl power off || true
+        sleep 1
+        bluetoothctl power on || die "Failed to power hci0 back on after firmware reload"
+    elif command -v btmgmt >/dev/null 2>&1; then
+        btmgmt power off || true
+        sleep 1
+        btmgmt power on || die "btmgmt power on failed"
+    else
+        die "Neither bluetoothctl (with active service) nor btmgmt is available."
+    fi
+    echo "HCI power cycle completed cleanly."
+}
+
+cmd_stage_qca() {
+    require_root
+    src=${1:-}
+    [ -n "$src" ] && [ -d "$src" ] || die "Usage: sgl-bt-setup stage-qca <qca-firmware-dir>"
+    fw_root=$(find_fw_root || echo "/usr/lib/firmware")
+    dst="$fw_root/qca"
+    for f in $QCA_FILES; do
+        [ -r "$src/$f" ] || die "Missing $f in $src"
+    done
+    mkdir -p "$dst"
+    chmod 0755 "$dst" || die "Failed to set permissions on $dst"
+    chown 0:0 "$dst" || die "Failed to set ownership on $dst"
+    for f in $QCA_FILES; do
+        cp -f "$src/$f" "$dst/$f" || die "Failed to copy $f"
+        chown 0:0 "$dst/$f" || die "Failed to set ownership on $dst/$f"
+        chmod 0644 "$dst/$f" || die "Failed to set permissions on $dst/$f"
+    done
+    echo "Staged WCN7850 QCA files into $dst"
+}
+
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+    status)    cmd_status "$@" ;;
+    enable)    cmd_enable "$@" ;;
+    smoke)     cmd_smoke "$@" ;;
+    scan)      cmd_scan "$@" ;;
+    pair)      cmd_pair "$@" ;;
+    reload-fw) cmd_reload_fw "$@" ;;
+    stage-qca) cmd_stage_qca "$@" ;;
+    help|-h|--help) usage ;;
+    *) echo "Unknown command: $cmd" >&2; usage >&2; exit 2 ;;
+esac

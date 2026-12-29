@@ -1,0 +1,21 @@
+# Additive WCN7850 Wi-Fi 7 + BlueZ Bluetooth profile for the Yoga 83QR.
+# Leaves kas/yoga-83qr-wifi.yml and sgl-yoga-wifi.bb unchanged for existing tests.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-wifi.yml
+
+target:
+  - sgl-yoga-wifi
+
+local_conf_header:
+  yoga_wireless: |
+    # Enable the Bluetooth distro feature so bluez5 builds systemd and D-Bus
+    # integration cleanly alongside wifi and polkit from kas/yoga-83qr-wifi.yml.
+    DISTRO_FEATURES:append = " bluetooth"
+    # Ensure bluez5 builds bluetoothctl (readline), systemd unit, and btmgmt (tools).
+    PACKAGECONFIG:append:pn-bluez5 = " readline systemd tools"
+    # Add BlueZ and wireless tools additively to graphical Wi-Fi targets without
+    # modifying sgl-yoga-wifi.bb or pulling proprietary linux-firmware into Git/rootfs.
+    IMAGE_INSTALL:append:pn-sgl-yoga-wifi = " bluez5 bluez5-noinst-tools util-linux-rfkill iw wireless-regdb-static"
+    IMAGE_INSTALL:append:pn-sgl-yoga-luks-desktop = " bluez5 bluez5-noinst-tools util-linux-rfkill iw wireless-regdb-static"
