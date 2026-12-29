@@ -1,0 +1,49 @@
+# Built-in kernel additions for the SGL Space Flight Computer Core profile
+# (Lenovo Yoga Slim 7x Gen 11 / 83QR, X2E-80-100 Mahua, Linux v7.4).
+# Bare symbol names (without CONFIG_ prefix), matching kernel/hardware.txt.
+
+# Qualcomm Hardware Cryptographic Engine (QCE) + BAM DMA + TRNG
+QCOM_BAM_DMA
+CRYPTO_HW
+CRYPTO_DEV_QCE
+CRYPTO_DEV_QCE_SKCIPHER
+CRYPTO_DEV_QCE_SHA
+CRYPTO_DEV_QCE_AEAD
+HW_RANDOM_QCOM
+
+# ARMv8.4 Cryptographic Extensions (direct LUKS2 AES-XTS / SHA2 / GHASH speedup)
+ARM64_CRYPTO
+CRYPTO_AES_ARM64_CE
+CRYPTO_AES_ARM64_CE_BLK
+CRYPTO_AES_ARM64_CE_CCM
+CRYPTO_GHASH_ARM64_CE
+CRYPTO_SHA2_ARM64_CE
+CRYPTO_SHA512_ARM64_CE
+CRYPTO_XTS
+
+# Persistent Reed-Solomon ECC Black-Box Flight Recorder (pstore / ramoops)
+PSTORE
+PSTORE_CONSOLE
+PSTORE_PMSG
+PSTORE_FTRACE
+PSTORE_RAM
+REED_SOLOMON
+REED_SOLOMON_ENC8
+REED_SOLOMON_DEC8
+
+# Hardware Fault Telemetry (EDAC / Qualcomm LLCC SRAM ECC + RAS)
+RAS
+EDAC
+EDAC_SUPPORT
+EDAC_QCOM
+
+# ARMv8 PMUv3 Hardware Performance Counters & CoreSight Trace Fabric
+PERF_EVENTS
+ARM_PMU
+ARM_PMUV3
+CORESIGHT
+CORESIGHT_LINKS_AND_SINKS
+CORESIGHT_LINK_AND_SINK_TMC
+CORESIGHT_STM
+CORESIGHT_CATU
+STM
