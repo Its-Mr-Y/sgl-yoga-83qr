@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ *
+ * Modular v7.4 device tree overlay applying post-v7.4 upstream Linux master
+ * (7.5) Mahua/Yoga Slim 7x Gen 11 fixes and the EC node onto the v7.4-derived
+ * 12-core 83QR Mahua DTB produced by scripts/mahua.py.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/interrupt-controller/irq.h>
+
+&gmu {
+	compatible = "qcom,adreno-gmu-x285.0", "qcom,adreno-gmu";
+};
+
+&gpu {
+	compatible = "qcom,adreno-44060000", "qcom,adreno";
+};
+
+/*
+ * FDT overlays cannot delete bias-disable from the base DTB's ec_int_n_default
+ * node, so define a dedicated pull-up state for TLMM GPIO 66 here.
+ */
+&tlmm {
+	ec_int_n_pull_up: ec-int-n-pull-up-state {
+		pins = "gpio66";
+		function = "gpio";
+		bias-pull-up;
+	};
+};
+
+&i2c9 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	embedded-controller@70 {
+		compatible = "lenovo,yoga-slim7x-gen11-ec";
+		reg = <0x70>;
+
+		interrupts-extended = <&tlmm 66 IRQ_TYPE_EDGE_FALLING>;
+
+		pinctrl-0 = <&ec_int_n_pull_up>;
+		pinctrl-names = "default";
+	};
+};
+
+&lpass_vamacro {
+	vdd-micb-supply = <&vreg_l1b_e0>;
+};
+
+&smb2370_l_e2 {
+	status = "okay";
+};
+
+&tcsr {
+	vdda-qrefrpt3-0p9-supply = <&vreg_l1f_e1>;
+	vdda-qrefrpt5-0p9-supply = <&vreg_l2h_e0>;
+	vdda-qrefrx3-0p9-supply = <&vreg_l2h_e0>;
+	vdda-refgen3-0p9-supply = <&vreg_l1f_e1>;
+	vdda-refgen3-1p2-supply = <&vreg_l4f_e1>;
+};
+
+&usb_0 {
+	snps,resume-hs-terminations;
+};
+
+&usb_0_qmpphy {
+	vdda-phy-supply = <&vreg_l3f_e0>;
+	vdda-pll-supply = <&vreg_l4h_e0>;
+};
+
+&usb_1 {
+	snps,resume-hs-terminations;
+};
+
+&usb_1_qmpphy {
+	vdda-phy-supply = <&vreg_l1h_e0>;
+	vdda-pll-supply = <&vreg_l4h_e0>;
+};
+
+&usb_2 {
+	snps,resume-hs-terminations;
+};
+
+&usb_2_qmpphy {
+	vdda-phy-supply = <&vreg_l4c_e1>;
+	vdda-pll-supply = <&vreg_l4f_e1>;
+	refgen-supply = <&vreg_l4f_e1>;
+};
+
+&usb_hs {
+	snps,resume-hs-terminations;
+};
+
+&usb_mp {
+	snps,resume-hs-terminations;
+};
+
+&vreg_l15b_e0 {
+	regulator-always-on;
+};
+
+&vreg_l18b_e0 {
+	regulator-always-on;
+};
+
+&vreg_l2c_e1 {
+	regulator-min-microvolt = <1216000>;
+	regulator-max-microvolt = <1216000>;
+};
+
+&vreg_l3c_e1 {
+	regulator-min-microvolt = <952000>;
+	regulator-max-microvolt = <952000>;
+};
+
+&vreg_l4c_e1 {
+	regulator-boot-on;
+};
+
+&vreg_l2f_e0 {
+	regulator-min-microvolt = <944000>;
+	regulator-max-microvolt = <944000>;
+};
+
+&vreg_l1f_e1 {
+	regulator-min-microvolt = <904000>;
+	regulator-max-microvolt = <904000>;
+};

@@ -1,0 +1,426 @@
+#!/bin/sh
+# sgl-ec-ctl: inspect and control the Lenovo Yoga Slim 7x Gen 11 EC
+# (lenovo-yoga-slim7x-gen11-ec: yoga_slim7x_ec hwmon, platform::kbd_backlight,
+# fn_lock, and platform::micmute).
+
+set -u
+
+SYS_HWMON_DIR=${SGL_EC_HWMON_DIR:-/sys/class/hwmon}
+SYS_LEDS_DIR=${SGL_EC_LEDS_DIR:-/sys/class/leds}
+SYS_I2C_DIR=${SGL_EC_I2C_DIR:-/sys/bus/i2c/drivers/lenovo-yoga-slim7x-gen11-ec}
+
+usage() {
+    cat <<'EOF'
+Usage: sgl-ec-ctl [command]
+
+Commands:
+  status                    Show hwmon sensors, kbd backlight, fn_lock, micmute (default)
+  temps                     Read yoga_slim7x_ec hwmon thermistors
+  fan                       Read yoga_slim7x_ec hwmon fan speed
+  hwmon                     Read all yoga_slim7x_ec hwmon sensors (temps + fan)
+  kbd [get]                 Print keyboard backlight level (0..max)
+  kbd <0..2|off|low|high|max|up|down|cycle>
+                            Set or step platform::kbd_backlight brightness
+  fn-lock [get]             Print Fn-lock state (0 or 1)
+  fn-lock <0|1|on|off|toggle>
+                            Set or toggle Fn-lock state (prints new state on toggle)
+  micmute                   Inspect platform::micmute LED state and trigger
+  help                      Show this help message
+EOF
+}
+
+err() {
+    printf 'sgl-ec-ctl: %s\n' "$*" >&2
+}
+
+is_uint() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    return 0
+}
+
+is_int() {
+    case "$1" in
+        ''|-) return 1 ;;
+        -*)
+            is_uint "${1#-}"
+            return $?
+            ;;
+        *)
+            is_uint "$1"
+            return $?
+            ;;
+    esac
+}
+
+find_hwmon() {
+    for d in "$SYS_HWMON_DIR"/hwmon*; do
+        [ -r "$d/name" ] || continue
+        read -r name < "$d/name" 2>/dev/null || continue
+        if [ "$name" = "yoga_slim7x_ec" ]; then
+            printf '%s\n' "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_fn_lock() {
+    for f in "$SYS_I2C_DIR"/*/fn_lock; do
+        if [ -e "$f" ]; then
+            printf '%s\n' "$f"
+            return 0
+        fi
+    done
+    if hm=$(find_hwmon 2>/dev/null) && [ -e "$hm/device/fn_lock" ]; then
+        printf '%s\n' "$hm/device/fn_lock"
+        return 0
+    fi
+    return 1
+}
+
+format_temp_mc() {
+    raw=$1
+    if ! is_int "$raw"; then
+        printf 'n/a'
+        return 0
+    fi
+    if [ "$raw" -lt 0 ]; then
+        abs=$((-raw))
+        printf -- '-%d.%d C' "$((abs / 1000))" "$(((abs % 1000) / 100))"
+    else
+        printf '%d.%d C' "$((raw / 1000))" "$(((raw % 1000) / 100))"
+    fi
+}
+
+cmd_temps() {
+    hm=$(find_hwmon) || {
+        err "yoga_slim7x_ec hwmon device not found under $SYS_HWMON_DIR"
+        return 1
+    }
+    found=0
+    for f in "$hm"/temp[0-9]*_input; do
+        [ -e "$f" ] || continue
+        found=1
+        base=${f%_input}
+        label=${base##*/}
+        if [ -r "${base}_label" ]; then
+            read -r label < "${base}_label" 2>/dev/null || label=${base##*/}
+        fi
+        raw=""
+        if [ -r "$f" ]; then
+            read -r raw < "$f" 2>/dev/null || raw=""
+        fi
+        printf '%s: %s\n' "$label" "$(format_temp_mc "$raw")"
+    done
+    if [ "$found" -eq 0 ]; then
+        err "no visible thermistors under $hm"
+        return 1
+    fi
+}
+
+cmd_fan() {
+    hm=$(find_hwmon) || {
+        err "yoga_slim7x_ec hwmon device not found under $SYS_HWMON_DIR"
+        return 1
+    }
+    found=0
+    for f in "$hm"/fan[0-9]*_input; do
+        [ -e "$f" ] || continue
+        found=1
+        base=${f%_input}
+        label=${base##*/}
+        if [ -r "${base}_label" ]; then
+            read -r label < "${base}_label" 2>/dev/null || label=${base##*/}
+        fi
+        raw=""
+        if [ -r "$f" ]; then
+            read -r raw < "$f" 2>/dev/null || raw=""
+        fi
+        if is_uint "$raw"; then
+            printf '%s: %s RPM\n' "$label" "$raw"
+        else
+            printf '%s: n/a\n' "$label"
+        fi
+    done
+    if [ "$found" -eq 0 ]; then
+        err "no fan inputs under $hm"
+        return 1
+    fi
+}
+
+cmd_hwmon() {
+    cmd_temps || return $?
+    cmd_fan 2>/dev/null || true
+}
+
+cmd_kbd() {
+    led="$SYS_LEDS_DIR/platform::kbd_backlight"
+    if [ ! -d "$led" ]; then
+        err "LED device not found: $led"
+        return 1
+    fi
+    if [ ! -r "$led/brightness" ]; then
+        err "cannot read $led/brightness"
+        return 1
+    fi
+    read -r cur < "$led/brightness" 2>/dev/null || {
+        err "failed to read $led/brightness"
+        return 1
+    }
+    max=2
+    if [ -r "$led/max_brightness" ]; then
+        read -r max_read < "$led/max_brightness" 2>/dev/null || max_read=""
+        is_uint "$max_read" && max=$max_read
+    fi
+
+    arg=${1:-get}
+    if [ "$arg" = "set" ]; then
+        shift
+        [ $# -eq 1 ] || {
+            err "usage: sgl-ec-ctl kbd set <0..$max|off|low|high|max|up|down|cycle>"
+            return 2
+        }
+        arg=$1
+    elif [ $# -gt 1 ]; then
+        err "too many arguments for kbd"
+        return 2
+    fi
+
+    case "$arg" in
+        get)
+            printf '%s\n' "$cur"
+            return 0
+            ;;
+        off) new=0 ;;
+        low)
+            new=1
+            [ "$new" -gt "$max" ] && new=$max
+            ;;
+        high|max) new=$max ;;
+        up)
+            is_uint "$cur" || { err "invalid brightness '$cur' in $led/brightness"; return 1; }
+            new=$((cur + 1))
+            [ "$new" -gt "$max" ] && new=$max
+            ;;
+        down)
+            is_uint "$cur" || { err "invalid brightness '$cur' in $led/brightness"; return 1; }
+            new=$((cur - 1))
+            [ "$new" -lt 0 ] && new=0
+            ;;
+        cycle)
+            is_uint "$cur" || { err "invalid brightness '$cur' in $led/brightness"; return 1; }
+            new=$(((cur + 1) % (max + 1)))
+            ;;
+        *)
+            if ! is_uint "$arg" || [ "$arg" -gt "$max" ]; then
+                err "invalid keyboard backlight level '$arg' (expected 0..$max, off, low, high, max, up, down, cycle)"
+                return 2
+            fi
+            new=$arg
+            ;;
+    esac
+
+    if [ ! -w "$led/brightness" ]; then
+        err "$led/brightness is not writable (install 90-sgl-ec.rules or run as root)"
+        return 1
+    fi
+    printf '%s\n' "$new" > "$led/brightness" || {
+        err "failed to write $new to $led/brightness"
+        return 1
+    }
+}
+
+cmd_fn_lock() {
+    fn_path=$(find_fn_lock) || {
+        err "fn_lock sysfs attribute not found under $SYS_I2C_DIR"
+        return 1
+    }
+    if [ ! -r "$fn_path" ]; then
+        err "cannot read $fn_path"
+        return 1
+    fi
+
+    arg=${1:-get}
+    if [ "$arg" = "set" ]; then
+        shift
+        [ $# -eq 1 ] || {
+            err "usage: sgl-ec-ctl fn-lock set <0|1|on|off|toggle>"
+            return 2
+        }
+        arg=$1
+    elif [ $# -gt 1 ]; then
+        err "too many arguments for fn-lock"
+        return 2
+    fi
+
+    read -r cur < "$fn_path" 2>/dev/null || {
+        err "failed to read $fn_path"
+        return 1
+    }
+
+    case "$arg" in
+        get)
+            printf '%s\n' "$cur"
+            return 0
+            ;;
+        1|on|enable) new=1 ;;
+        0|off|disable) new=0 ;;
+        toggle)
+            if [ "$cur" = "1" ]; then
+                new=0
+            else
+                new=1
+            fi
+            ;;
+        *)
+            err "invalid fn-lock value '$arg' (expected get, 0, 1, on, off, toggle)"
+            return 2
+            ;;
+    esac
+
+    if [ ! -w "$fn_path" ]; then
+        err "$fn_path is not writable (install 90-sgl-ec.rules or run as root)"
+        return 1
+    fi
+    printf '%s\n' "$new" > "$fn_path" || {
+        err "failed to write $new to $fn_path"
+        return 1
+    }
+    if [ "$arg" = "toggle" ]; then
+        printf '%s\n' "$new"
+    fi
+}
+
+read_micmute_line() {
+    led="$SYS_LEDS_DIR/platform::micmute"
+    [ -d "$led" ] || return 1
+    cur="?"
+    max="1"
+    if [ -r "$led/brightness" ]; then
+        read -r cur < "$led/brightness" 2>/dev/null || cur="?"
+    fi
+    if [ -r "$led/max_brightness" ]; then
+        read -r max < "$led/max_brightness" 2>/dev/null || max="1"
+    fi
+    state="unknown"
+    if [ "$cur" = "0" ]; then
+        state="off"
+    elif is_uint "$cur" && [ "$cur" -gt 0 ]; then
+        state="on"
+    fi
+    trig="unknown"
+    if [ -r "$led/trigger" ]; then
+        read -r trig_line < "$led/trigger" 2>/dev/null || trig_line=""
+        trig="none"
+        case " $trig_line " in
+            *' ['*'] '*)
+                trig=${trig_line#*\[}
+                trig=${trig%%\]*}
+                ;;
+        esac
+    fi
+    printf 'micmute: %s (brightness=%s/%s, trigger=%s)\n' "$state" "$cur" "$max" "$trig"
+}
+
+cmd_micmute() {
+    if [ $# -gt 1 ] || { [ $# -eq 1 ] && [ "$1" != "get" ] && [ "$1" != "status" ]; }; then
+        err "platform::micmute is kernel-managed (inspection only; use 'sgl-ec-ctl micmute')"
+        return 2
+    fi
+    read_micmute_line || {
+        err "LED device not found: $SYS_LEDS_DIR/platform::micmute"
+        return 1
+    }
+}
+
+cmd_status() {
+    any=0
+    if hm=$(find_hwmon 2>/dev/null); then
+        any=1
+        printf 'hwmon (%s):\n' "$hm"
+        for f in "$hm"/temp[0-9]*_input; do
+            [ -e "$f" ] || continue
+            base=${f%_input}
+            label=${base##*/}
+            if [ -r "${base}_label" ]; then
+                read -r label < "${base}_label" 2>/dev/null || label=${base##*/}
+            fi
+            raw=""
+            [ -r "$f" ] && read -r raw < "$f" 2>/dev/null || raw=""
+            printf '  %s: %s\n' "$label" "$(format_temp_mc "$raw")"
+        done
+        for f in "$hm"/fan[0-9]*_input; do
+            [ -e "$f" ] || continue
+            base=${f%_input}
+            label=${base##*/}
+            if [ -r "${base}_label" ]; then
+                read -r label < "${base}_label" 2>/dev/null || label=${base##*/}
+            fi
+            raw=""
+            [ -r "$f" ] && read -r raw < "$f" 2>/dev/null || raw=""
+            if is_uint "$raw"; then
+                printf '  %s: %s RPM\n' "$label" "$raw"
+            else
+                printf '  %s: n/a\n' "$label"
+            fi
+        done
+    else
+        printf 'hwmon: unavailable\n'
+    fi
+
+    kbd_led="$SYS_LEDS_DIR/platform::kbd_backlight"
+    if [ -r "$kbd_led/brightness" ]; then
+        any=1
+        read -r kcur < "$kbd_led/brightness" 2>/dev/null || kcur="?"
+        kmax="2"
+        [ -r "$kbd_led/max_brightness" ] && read -r kmax < "$kbd_led/max_brightness" 2>/dev/null || true
+        printf 'kbd_backlight: %s/%s\n' "$kcur" "$kmax"
+    else
+        printf 'kbd_backlight: unavailable\n'
+    fi
+
+    if fn_path=$(find_fn_lock 2>/dev/null) && [ -r "$fn_path" ]; then
+        any=1
+        read -r fcur < "$fn_path" 2>/dev/null || fcur="?"
+        case "$fcur" in
+            1) fstate="on (1)" ;;
+            0) fstate="off (0)" ;;
+            *) fstate=$fcur ;;
+        esac
+        printf 'fn_lock: %s\n' "$fstate"
+    else
+        printf 'fn_lock: unavailable\n'
+    fi
+
+    if read_micmute_line 2>/dev/null; then
+        any=1
+    else
+        printf 'micmute: unavailable\n'
+    fi
+
+    if [ "$any" -eq 0 ]; then
+        err "no lenovo-yoga-slim7x-gen11-ec sysfs interfaces found"
+        return 1
+    fi
+}
+
+cmd=${1:-status}
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+    status) cmd_status ;;
+    temps|temp|thermistors) cmd_temps ;;
+    fan) cmd_fan ;;
+    hwmon|sensors) cmd_hwmon ;;
+    kbd|kbd-backlight|kbd_backlight) cmd_kbd "$@" ;;
+    fn-lock|fn_lock|fnlock) cmd_fn_lock "$@" ;;
+    micmute|mic-mute|mic_mute) cmd_micmute "$@" ;;
+    -h|--help|help) usage ;;
+    *)
+        err "unknown command: $cmd"
+        usage >&2
+        exit 2
+        ;;
+esac

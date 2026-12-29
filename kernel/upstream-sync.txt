@@ -1,0 +1,11 @@
+# Kernel symbols for upstream Linux 7.5 Mahua/Yoga Slim 7x Gen 11 EC sync.
+# Format matches kernel/hardware.txt (bare symbol names, no CONFIG_ prefix).
+# Note: in Linux v7.4, the audio-micmute LED trigger is provided by SND_CTL_LED
+# (selected by EC_LENOVO_YOGA_SLIM7X_GEN11 when SND=y) plus LEDS_TRIGGERS;
+# LEDS_TRIGGER_AUDIO is legacy and absent from v7.4 Kconfig.
+ARM64_PLATFORM_DEVICES
+EC_LENOVO_YOGA_SLIM7X_GEN11
+HWMON
+NEW_LEDS
+LEDS_CLASS
+LEDS_TRIGGERS

@@ -1,0 +1,22 @@
+# SGL 83QR profile referencing the post-v7.4 upstream Linux master (7.5)
+# Mahua device tree sync and Lenovo Yoga Slim 7x Gen 11 EC driver support.
+# Uses the pinned Scarthgap/SGL configuration from kas/yoga-83qr.yml; the
+# kernel Image, EC fragment, and Mahua DTB/DTBO are built outside BitBake
+# (see scripts/build-mahua-upstream-dt.py and meta-sgl-lenovo-glymur).
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr.yml
+
+target:
+  - sgl-yoga-initramfs
+
+local_conf_header:
+  yoga_upstream_dt: |
+    # Keep linux-dummy as the BitBake kernel placeholder; the physical 83QR
+    # kernel and upstream-synced Mahua DTB are built externally.
+    SGL_YOGA_UPSTREAM_DTS = "hardware/mahua-lenovo-yoga-slim7x-gen11.dts"
+    SGL_YOGA_UPSTREAM_DTSO = "hardware/overlays/yoga-83qr-upstream-sync.dtso"
+    SGL_YOGA_EC_KCONFIG_FRAGMENT = "meta-sgl-lenovo-glymur/recipes-kernel/linux/files/yoga-83qr-ec.cfg"
+    SGL_YOGA_EC_KERNEL_PATCH = "kernel/patches/0003-platform-arm64-lenovo-yoga-slim7x-gen11-ec.patch"
+    SGL_YOGA_EC_SYMBOLS = "kernel/upstream-sync.txt"

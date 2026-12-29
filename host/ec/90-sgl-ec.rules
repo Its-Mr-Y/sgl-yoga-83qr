@@ -1,0 +1,4 @@
+# Let the desktop user (group yoga) control the Lenovo Yoga Slim 7x Gen 11
+# embedded controller keyboard backlight and Fn-lock sysfs interfaces.
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="platform::kbd_backlight", RUN+="/bin/chgrp yoga /sys%p/brightness", RUN+="/bin/chmod g+w /sys%p/brightness"
+ACTION=="add|bind|change", SUBSYSTEM=="i2c", DRIVER=="lenovo-yoga-slim7x-gen11-ec", RUN+="/bin/chgrp yoga /sys%p/fn_lock", RUN+="/bin/chmod g+w /sys%p/fn_lock"
