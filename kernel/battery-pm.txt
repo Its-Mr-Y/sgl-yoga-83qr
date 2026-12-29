@@ -1,0 +1,32 @@
+# Verified Linux v7.4 ARM64/Qualcomm power-management built-in symbols for Yoga 83QR (Mahua).
+# Format matches kernel/hardware.txt (bare Kconfig symbol names, =y built-in; CONFIG_MODULES is off).
+# Note: Static Kconfig verification only; physical Yoga 83QR hardware residency is not yet tested.
+
+# Core PM & Runtime PM
+# Note: Legacy CONFIG_PM_RUNTIME was merged into CONFIG_PM in Linux 3.19 and does not exist in v7.4.
+PM
+SUSPEND
+PM_SLEEP
+WQ_POWER_EFFICIENT_DEFAULT
+
+# Tickless idle & PSCI CPU / hierarchical domain idle (binds cpu_c4, cluster_cl5, domain_ss3)
+NO_HZ_IDLE
+CPU_IDLE
+ARM_PSCI_CPUIDLE
+ARM_PSCI_CPUIDLE_DOMAIN
+
+# CPUFreq & Energy-Aware Scheduling (asymmetric 2x6 Mahua: qcom,oryon-2-2 + qcom,oryon-2-1 via scmi_perf)
+CPU_FREQ
+CPU_FREQ_GOV_SCHEDUTIL
+CPU_FREQ_GOV_POWERSAVE
+CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
+ENERGY_MODEL
+
+# PCIe ASPM & L1 substates (L0s, L1, L1.1/L1.2)
+PCIEASPM
+PCIEASPM_POWER_SUPERSAVE
+
+# Qualcomm RPMH/SMEM sleep stats (binds sram@c30f000 "qcom,rpmh-stats" -> /sys/kernel/debug/qcom_stats)
+# Must be built-in (=y) because scripts/build-v1 strips =m from defconfig; requires DEBUG_FS at runtime.
+DEBUG_FS
+QCOM_STATS

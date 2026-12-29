@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Device tree overlay for Lenovo Yoga Slim 7x Gen 11 (83QR / Mahua)
+ *
+ * Cleanly disables the unpopulated WWAN M.2 slot (PCIe6 controller, PCIe6 PHY,
+ * and its 3.3V fixed regulator) so the kernel does not probe unused clocks,
+ * GDSCs, interconnects, or GPIOs (TLMM 149/150/151/246).
+ */
+/dts-v1/;
+/plugin/;
+
+&pcie6 {
+	status = "disabled";
+};
+
+&pcie6_phy {
+	status = "disabled";
+};
+
+&vreg_wwan {
+	status = "disabled";
+};

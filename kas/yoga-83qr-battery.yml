@@ -1,0 +1,17 @@
+# Battery and deep-idle power management desktop profile for the Yoga 83QR.
+# Layers sgl-power (CLI, systemd daemon, and AC/battery udev rules) onto the
+# encrypted graphical desktop without altering the offline installer images.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-luks-desktop.yml
+
+target:
+  - sgl-yoga-luks-desktop
+
+local_conf_header:
+  yoga_battery: |
+    IMAGE_INSTALL:append:pn-sgl-yoga-luks-desktop = " sgl-power"
+    IMAGE_INSTALL:append:pn-sgl-yoga-wifi = " sgl-power"
+    IMAGE_INSTALL:append:pn-sgl-yoga-desktop = " sgl-power"
+    IMAGE_INSTALL:append:pn-sgl-yoga-disk = " sgl-power"

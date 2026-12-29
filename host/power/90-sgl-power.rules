@@ -1,0 +1,2 @@
+# Automatically switch sgl-power profile when AC / USB-PD / battery supply state changes.
+ACTION=="add|change", SUBSYSTEM=="power_supply", RUN+="/usr/local/sbin/sgl-power auto --if-changed --quiet"
