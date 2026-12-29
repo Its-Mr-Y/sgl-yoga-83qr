@@ -1,0 +1,77 @@
+# Space Grade Linux — Boot Guard & Hardware Watchdog Kernel Config Policy
+# Target: Yoga 83QR / Mahua 12-core (feat/safety-dual-slot-efi-recovery)
+#
+# Purpose:
+#   Prevent single-slot boot bricks when testing experimental Slot B kernels,
+#   overlays, or power/clock changes. If a candidate boot hangs before
+#   host/boot-guard/sgl-boot-confirm confirms health, QCOM_WDT or PANIC_TIMEOUT
+#   forces a hardware/warm reboot back to efi/ab-loader.c, which decrements
+#   tries_remaining in \SGL\ABSTATE.BIN and rolls back to known-good Slot A
+#   (\SGL\A) or Recovery (\SGL\RECOV).
+#
+# Constraints & Coupling:
+#   1. Loadable modules are forbidden (CONFIG_MODULES is in
+#      kernel/disabled-symbols.txt and scripts/hw-kernel.py OFF). All watchdog
+#      and pstore drivers below MUST be built-in (=y).
+#   2. kernel/yoga83qr.cfg sets CONFIG_CMDLINE_FORCE=y with efi=noruntime,
+#      disabling CONFIG_EFIVAR_FS. Do NOT enable PSTORE_EFI or efivar-backed
+#      boot counters; use ESP \SGL\ABSTATE.BIN + PSTORE_RAM instead.
+#   3. hardware/glymur-lenovo-yoga-slim7x.dts (SHA-256 pinned) defines
+#      sleep_clk at 32000 Hz, and upstream glymur.dtsi defines
+#      watchdog@17600000 ("qcom,apss-wdt-glymur", "qcom,kpss-wdt",
+#      reg <0x0 0x17600000 0x0 0x1000>, GIC_SPI 0). With a 20-bit counter
+#      (0xFFFFF ticks @ 32000 Hz), the maximum hardware bite timeout is 32 s.
+#   4. Do not modify hardware/glymur-lenovo-yoga-slim7x.dts directly.
+
+# --- 1. Core Watchdog & QCOM APSS Watchdog (QCOM_WDT) -----------------------
+# QCOM_WDT is already listed in kernel/hardware.txt. WATCHDOG and WATCHDOG_CORE
+# are required built-in dependencies and should be pinned explicitly alongside
+# QCOM_WDT in required/selected build checks so defconfig drift cannot drop them.
+CONFIG_WATCHDOG=y
+CONFIG_WATCHDOG_CORE=y
+CONFIG_QCOM_WDT=y
+
+# --- 2. Magic-Close Behavior (WATCHDOG_NOWAYOUT) ----------------------------
+# Off by default for debug and early bring-up:
+#   Allows host/boot-guard/sgl-boot-confirm (in disarm/auto mode) or a debug
+#   shell to disarm /dev/watchdog0 by writing the magic-close byte 'V' once
+#   the slot passes root mount, systemd, and payload checks.
+# Production hardening option:
+#   Set CONFIG_WATCHDOG_NOWAYOUT=y in locked-down builds to prevent disarming
+#   /dev/watchdog0 after open; requires continuous userspace keepalive
+#   (e.g., systemd RuntimeWatchdogSec <= 32s, typically 15-20s).
+# CONFIG_WATCHDOG_NOWAYOUT is not set
+
+# --- 3. Crash Log Retention Across Reboot (PSTORE / PSTORE_RAM) -------------
+# Preserves kernel oops, panic, and console ring buffers across warm reboots
+# so failures in an experimental Slot B boot can be inspected under
+# /sys/fs/pstore after automatic rollback to Slot A.
+# Note: PSTORE_RAM (ramoops) requires a reserved-memory ramoops region in a
+# runtime DT overlay or ramoops.* parameters; UEFI runtime pstore is unused
+# because efi=noruntime is forced.
+CONFIG_PSTORE=y
+CONFIG_PSTORE_RAM=y
+
+# --- 4. Automatic Panic Reboot Timeout (PANIC_TIMEOUT=15) -------------------
+# Compiles in a 15-second automatic reboot after kernel panic (within the 32 s
+# QCOM_WDT ceiling) instead of halting indefinitely on panic.
+# IMPORTANT CONFIG_CMDLINE_FORCE=y INTERACTION:
+#   kernel/yoga83qr.cfg currently forces CONFIG_CMDLINE with "panic=0" (plus
+#   "dtb=/YOGA.DTB initrd=/INITRD.GZ"), which overrides CONFIG_PANIC_TIMEOUT=15
+#   and bootloader BLS "options" at runtime. Do not mutate kernel/yoga83qr.cfg
+#   in place (scripts/build-v1 and scripts/hw-kernel.py pin its exact values).
+#   Instead, generate a boot-guarded config/fragment with:
+#     python3 scripts/ab-efi-layout.py kconfig-apply kernel/yoga83qr.cfg \
+#       --output /tmp/yoga83qr-bootguard.cfg [--clear-legacy-boot-args]
+#   and validate it prior to building/staging with:
+#     python3 scripts/ab-efi-layout.py kconfig-check /tmp/yoga83qr-bootguard.cfg
+CONFIG_PANIC_TIMEOUT=15
+
+# --- 5. Verification Status -------------------------------------------------
+# Verified statically against repository files and upstream v7.4 glymur.dtsi:
+#   - watchdog@17600000 binding, sleep_clk (32000 Hz), and 32 s max timeout.
+#   - Compatibility with host/boot-guard/sgl-boot-confirm, efi/ab-boot.h, and
+#     kernel/disabled-symbols.txt / kernel/yoga83qr.cfg constraints.
+# NOT verified on physical Lenovo Yoga 83QR hardware:
+#   - Hardware QCOM_WDT bite reset behavior, DRAM retention for PSTORE_RAM
+#     across warm/cold resets, and end-to-end physical Slot B -> Slot A rollback.
