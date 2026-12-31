@@ -59,7 +59,7 @@ def _has_dt_toolchain():
 
 def _hw_config(*extra):
     lines = ["CONFIG_PCI=y", "CONFIG_CMDLINE_FORCE=y", f"CONFIG_CMDLINE={BASE_CMDLINE}"]
-    for key in (*hw["ADD"], *hw["SELECTED"], *extra):
+    for key in dict.fromkeys((*hw["ADD"], *hw["SELECTED"], *extra)):
         lines.append(f"CONFIG_{key}=y")
     return "\n".join(lines) + "\n"
 
