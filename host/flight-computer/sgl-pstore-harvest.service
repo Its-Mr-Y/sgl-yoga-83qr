@@ -1,0 +1,17 @@
+[Unit]
+Description=Space Grade Linux Black-Box pstore/ramoops Flight Recorder Harvester
+After=local-fs.target sys-fs-pstore.mount
+ConditionDirectoryNotEmpty=/sys/fs/pstore
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sgl-flight-cockpit --mode harvest-pstore --pstore-dir /sys/fs/pstore --archive-dir /var/lib/sgl-flight/pstore
+StateDirectory=sgl-flight
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sgl-flight
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
