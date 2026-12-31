@@ -23,3 +23,5 @@ CRYPTO_ZSTD
 TRANSPARENT_HUGEPAGE
 LRU_GEN
 LRU_GEN_ENABLED
+# NOTE (verified on 83QR hardware/QEMU): pass zram.num_devices=0 on kernel cmdline
+# so luks-disk-init fixed_disks=1 ignores zram0; sgl-mem-tune hot-adds zram0 on demand.
