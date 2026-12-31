@@ -255,7 +255,7 @@ class OverlayAndDtbTests(unittest.TestCase):
             )
             for usb_path in ("/soc@0/usb@a600000", "/soc@0/usb@a800000", "/soc@0/usb@a000000"):
                 self.assertIn("snps,resume-hs-terminations", props[usb_path])
-                self.assertIn("usb-role-switch", props[usb_path])
+                self.assertEqual(props[usb_path].get("dr_mode"), b"host\0")
 
             # Match exact regulator phandles by regulator-name for robustness
             reg_by_name = {

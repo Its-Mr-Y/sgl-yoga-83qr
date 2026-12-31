@@ -22,7 +22,8 @@
  */
 &usb_0 {
 	snps,resume-hs-terminations;
-	usb-role-switch;
+	/* Host-only DWC3 (CONFIG_USB_DWC3_HOST=y, USB_GADGET=n): omit usb-role-switch so ucsi_glink does not stall on -EPROBE_DEFER */
+	dr_mode = "host";
 	status = "okay";
 };
 
@@ -72,7 +73,8 @@
  */
 &usb_1 {
 	snps,resume-hs-terminations;
-	usb-role-switch;
+	/* Host-only DWC3 (CONFIG_USB_DWC3_HOST=y, USB_GADGET=n): omit usb-role-switch so ucsi_glink does not stall on -EPROBE_DEFER */
+	dr_mode = "host";
 	status = "okay";
 };
 
@@ -121,7 +123,8 @@
  */
 &usb_2 {
 	snps,resume-hs-terminations;
-	usb-role-switch;
+	/* Host-only DWC3 (CONFIG_USB_DWC3_HOST=y, USB_GADGET=n): omit usb-role-switch so ucsi_glink does not stall on -EPROBE_DEFER */
+	dr_mode = "host";
 	status = "okay";
 };
 
