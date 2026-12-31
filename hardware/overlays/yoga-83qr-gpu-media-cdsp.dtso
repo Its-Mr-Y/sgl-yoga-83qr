@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Lenovo Yoga Slim 7x Gen 11 (83QR / Mahua X2E-80-100) DT overlay:
+ *   - Mahua Adreno X2-85 GPU (qcom,adreno-44060000) and GMU (qcom,adreno-gmu-x285.0)
+ *   - Video CC sleep clock input (upstream 49451b0c1b)
+ *   - AV1E clock controller at 0x15220000 (upstream 317a30a3e4)
+ *   - CDSP FastRPC non-secure compute-cb reg and SMMU SID map (upstream 59cfafdd42)
+ *
+ * Targets Linux v7.4 mahua.dtsi + glymur-lenovo-yoga-slim7x.dts.
+ * Does not modify hardware/glymur-lenovo-yoga-slim7x.dts or TLMM GPIO 65.
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,glymur-gcc.h>
+#include <dt-bindings/clock/qcom,rpmh.h>
+#include <dt-bindings/power/qcom,rpmhpd.h>
+
+&gmu {
+	compatible = "qcom,adreno-gmu-x285.0", "qcom,adreno-gmu";
+};
+
+&gpu {
+	compatible = "qcom,adreno-44060000", "qcom,adreno";
+};
+
+&videocc {
+	clocks = <&rpmhcc RPMH_CXO_CLK>,
+		 <&rpmhcc RPMH_CXO_CLK_A>,
+		 <&sleep_clk>;
+};
+
+&soc {
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	av1ecc: clock-controller@15220000 {
+		compatible = "qcom,glymur-av1ecc";
+		reg = <0x0 0x15220000 0x0 0x14000>;
+		clocks = <&rpmhcc RPMH_CXO_CLK>,
+			 <&gcc GCC_AV1E_AHB_CLK>;
+
+		power-domains = <&rpmhpd RPMHPD_MMCX>,
+				<&rpmhpd RPMHPD_MXC>;
+		required-opps = <&rpmhpd_opp_low_svs>,
+				<&rpmhpd_opp_low_svs>;
+
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+		#power-domain-cells = <1>;
+	};
+};
+
+&remoteproc_cdsp {
+	glink-edge {
+		fastrpc {
+			compatible = "qcom,glymur-fastrpc", "qcom,kaanapali-fastrpc";
+			qcom,glink-channels = "fastrpcglink-apps-dsp";
+			label = "cdsp";
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			compute-cb@1 {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <1>;
+				iommus = <&apps_smmu 0x2401 0x440>,
+					 <&apps_smmu 0x1961 0x0>,
+					 <&apps_smmu 0x19c1 0x0>;
+				dma-coherent;
+			};
+
+			compute-cb@2 {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <2>;
+				iommus = <&apps_smmu 0x2402 0x440>,
+					 <&apps_smmu 0x1962 0x0>,
+					 <&apps_smmu 0x19c2 0x0>;
+				dma-coherent;
+			};
+
+			compute-cb@3 {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <3>;
+				iommus = <&apps_smmu 0x2403 0x440>,
+					 <&apps_smmu 0x1963 0x0>,
+					 <&apps_smmu 0x19c3 0x0>;
+				dma-coherent;
+			};
+
+			compute-cb@4 {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <4>;
+				iommus = <&apps_smmu 0x2404 0x440>,
+					 <&apps_smmu 0x1964 0x0>,
+					 <&apps_smmu 0x19c4 0x0>;
+				dma-coherent;
+			};
+
+			compute-cb@5 {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <5>;
+				iommus = <&apps_smmu 0x2405 0x440>,
+					 <&apps_smmu 0x1965 0x0>,
+					 <&apps_smmu 0x19c5 0x0>;
+				dma-coherent;
+			};
+
+			compute-cb@6 {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <6>;
+				iommus = <&apps_smmu 0x2406 0x440>,
+					 <&apps_smmu 0x1966 0x0>,
+					 <&apps_smmu 0x19c6 0x0>;
+				dma-coherent;
+			};
+
+			compute-cb@7 {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <7>;
+				iommus = <&apps_smmu 0x2407 0x440>,
+					 <&apps_smmu 0x1967 0x0>,
+					 <&apps_smmu 0x19c7 0x0>;
+				dma-coherent;
+			};
+
+			compute-cb@8 {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <8>;
+				iommus = <&apps_smmu 0x2408 0x440>,
+					 <&apps_smmu 0x1968 0x0>,
+					 <&apps_smmu 0x19c8 0x0>;
+				dma-coherent;
+			};
+
+			/* compute-cb@9 is secure and intentionally omitted */
+
+			compute-cb@c {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <0xc>;
+				iommus = <&apps_smmu 0x240c 0x440>,
+					 <&apps_smmu 0x196c 0x0>,
+					 <&apps_smmu 0x19cc 0x0>;
+				dma-coherent;
+			};
+
+			compute-cb@d {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <0xd>;
+				iommus = <&apps_smmu 0x240d 0x440>,
+					 <&apps_smmu 0x196d 0x0>,
+					 <&apps_smmu 0x19cd 0x0>;
+				dma-coherent;
+			};
+
+			compute-cb@e {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <0xe>;
+				iommus = <&apps_smmu 0x240e 0x440>,
+					 <&apps_smmu 0x196e 0x0>,
+					 <&apps_smmu 0x19ce 0x0>;
+				dma-coherent;
+			};
+		};
+	};
+};

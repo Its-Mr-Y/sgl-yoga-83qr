@@ -1,0 +1,358 @@
+#!/bin/sh
+# Inspect Mahua Adreno X2-85 GPU, MSM DRM driver, gen80100_sqe.fw, Freedreno/Turnip,
+# Iris V4L2 video nodes, and XFCE/Moonlight safe software fallback status.
+set -u
+
+usage() {
+    cat <<'EOF'
+Usage: sgl-gpu-check [--require-hw] [-h|--help]
+
+Inspect DRM/MSM, Adreno X2-85 DT identity, gen80100_sqe.fw presence,
+Freedreno/Turnip GL/Vulkan availability, Iris V4L2 nodes, and XFCE/Moonlight
+safe fallback readiness.
+
+Options:
+  --require-hw  Exit 1 unless DRM msm, gen80100_sqe.fw, and Freedreno/Turnip
+                user-space drivers are all present.
+  -h, --help    Show this help text and exit.
+EOF
+}
+
+require_hw=0
+for arg in "$@"; do
+    case "$arg" in
+        --require-hw) require_hw=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+SYS=${SGL_SYS_DIR:-/sys}
+DEV=${SGL_DEV_DIR:-/dev}
+ETC=${SGL_ETC_DIR:-/etc}
+ALPINE=${SGL_ALPINE_ROOT:-/opt/alpine}
+MOONLIGHT=${SGL_MOONLIGHT_BIN:-/usr/local/bin/sgl-moonlight}
+DT_BASE="$SYS/firmware/devicetree/base"
+
+has_msm_drm=0
+has_render_node=0
+has_sqe_fw=0
+has_freedreno_gl=0
+has_turnip_vk=0
+has_iris_v4l2=0
+safe_xorg_fallback=0
+moonlight_sw_forced=0
+
+read_dt_strings() {
+    [ -r "$1" ] || return 1
+    tr '\0' ' ' < "$1" 2>/dev/null | sed 's/[[:space:]]*$//'
+}
+
+read_kconfig() {
+    sym=$1
+    if [ -r /proc/config.gz ] && command -v gzip >/dev/null 2>&1; then
+        gzip -dc /proc/config.gz 2>/dev/null | grep -E "^${sym}=" | head -n 1 | cut -d= -f2
+        return 0
+    fi
+    return 1
+}
+
+fw_search_dirs() {
+    dirs="/usr/lib/firmware /lib/firmware"
+    custom=$(cat "$SYS/module/firmware_class/parameters/path" 2>/dev/null || true)
+    if [ -n "$custom" ]; then
+        dirs="$custom $dirs"
+    fi
+    if [ -n "${SGL_FW_DIR:-}" ]; then
+        dirs="$SGL_FW_DIR $dirs"
+    fi
+    printf '%s\n' "$dirs"
+}
+
+find_fw_file() {
+    rel=$1
+    for d in $(fw_search_dirs); do
+        if [ -f "$d/$rel" ]; then
+            printf '%s\n' "$d/$rel"
+            return 0
+        fi
+    done
+    return 1
+}
+
+run_alpine_cmd() {
+    cmd=$1
+    shift
+    if command -v "$cmd" >/dev/null 2>&1; then
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 5 "$cmd" "$@"
+        else
+            "$cmd" "$@"
+        fi
+        return $?
+    fi
+    if [ -x "$ALPINE/lib/ld-musl-aarch64.so.1" ] && [ -x "$ALPINE/usr/bin/bwrap" ] && [ -x "$ALPINE/usr/bin/$cmd" ]; then
+        # Build bwrap arguments safely in $@ while preserving original command arguments.
+        set -- "/usr/bin/$cmd" "$@"
+        if [ -n "${XAUTHORITY:-}" ] && [ -r "${XAUTHORITY}" ]; then
+            set -- --ro-bind "$XAUTHORITY" /tmp/.Xauthority --setenv XAUTHORITY /tmp/.Xauthority "$@"
+        fi
+        if [ -d /tmp/.X11-unix ]; then
+            set -- --ro-bind /tmp/.X11-unix /tmp/.X11-unix "$@"
+        fi
+        set -- "$ALPINE/usr/bin/bwrap" --die-with-parent \
+            --ro-bind "$ALPINE" / --dev-bind "$DEV" /dev \
+            --proc /proc --ro-bind "$SYS" /sys --tmpfs /tmp \
+            --setenv PATH /usr/bin:/bin "$@"
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 5 "$ALPINE/lib/ld-musl-aarch64.so.1" --library-path "$ALPINE/lib:$ALPINE/usr/lib" "$@"
+        else
+            "$ALPINE/lib/ld-musl-aarch64.so.1" --library-path "$ALPINE/lib:$ALPINE/usr/lib" "$@"
+        fi
+        return $?
+    fi
+    return 127
+}
+
+echo "=== SGL Graphics / GPU / Video Check ==="
+
+# 1. Device Tree identity
+echo ""
+echo "[1] Device Tree GPU, GMU & Video Clocks"
+if [ -d "$DT_BASE" ]; then
+    board_compat=$(read_dt_strings "$DT_BASE/compatible" || echo "unreadable")
+    echo "  [INFO] board compatible: $board_compat"
+
+    gpu_node="$DT_BASE/soc@0/gpu@3d00000"
+    if [ -d "$gpu_node" ]; then
+        gpu_compat=$(read_dt_strings "$gpu_node/compatible" || echo "unreadable")
+        gpu_status=$(read_dt_strings "$gpu_node/status" || echo "okay (implicit)")
+        case "$gpu_compat" in
+            *qcom,adreno-44060000*)
+                echo "  [OK]   gpu@3d00000: $gpu_compat (status: $gpu_status) [Mahua Adreno X2-85]" ;;
+            *qcom,adreno-44070001*)
+                echo "  [WARN] gpu@3d00000: $gpu_compat (status: $gpu_status) [Glymur X2-90 ID; Mahua X2-85 expects qcom,adreno-44060000]" ;;
+            *)
+                echo "  [INFO] gpu@3d00000: $gpu_compat (status: $gpu_status)" ;;
+        esac
+    else
+        echo "  [MISS] gpu@3d00000 DT node not found"
+    fi
+
+    gmu_node="$DT_BASE/soc@0/gmu@3d6c000"
+    if [ -d "$gmu_node" ]; then
+        gmu_compat=$(read_dt_strings "$gmu_node/compatible" || echo "unreadable")
+        gmu_status=$(read_dt_strings "$gmu_node/status" || echo "okay (implicit)")
+        case "$gmu_compat" in
+            *qcom,adreno-gmu-x285.0*)
+                echo "  [OK]   gmu@3d6c000: $gmu_compat (status: $gmu_status) [Mahua GMU]" ;;
+            *qcom,adreno-gmu-x285.1*)
+                echo "  [WARN] gmu@3d6c000: $gmu_compat (status: $gmu_status) [Glymur GMU ID; Mahua expects qcom,adreno-gmu-x285.0]" ;;
+            *)
+                echo "  [INFO] gmu@3d6c000: $gmu_compat (status: $gmu_status)" ;;
+        esac
+    else
+        echo "  [MISS] gmu@3d6c000 DT node not found"
+    fi
+
+    for cc in clock-controller@aaf0000 clock-controller@15220000; do
+        cc_node="$DT_BASE/soc@0/$cc"
+        if [ -d "$cc_node" ]; then
+            cc_compat=$(read_dt_strings "$cc_node/compatible" || echo "unreadable")
+            echo "  [OK]   $cc: $cc_compat"
+        else
+            echo "  [MISS] $cc DT node not found"
+        fi
+    done
+else
+    echo "  [INFO] $DT_BASE not available (running outside target DT sysfs)"
+fi
+
+# 2. Kernel DRM MSM & Iris V4L2 drivers
+echo ""
+echo "[2] Kernel DRM MSM, Render Nodes & Iris V4L2"
+for cfg in CONFIG_DRM_MSM CONFIG_DRM_MSM_GPU_STATE CONFIG_VIDEO_QCOM_IRIS CONFIG_CLK_GLYMUR_GPUCC CONFIG_CLK_GLYMUR_DISPCC; do
+    val=$(read_kconfig "$cfg" || true)
+    if [ -n "$val" ]; then
+        echo "  [INFO] $cfg=$val"
+    fi
+done
+
+if [ -d "$SYS/module/msm" ] || [ -d "$SYS/bus/platform/drivers/msm" ] || [ -d "$SYS/bus/platform/drivers/msm_drm" ]; then
+    echo "  [OK]   msm DRM driver registered in sysfs"
+else
+    echo "  [MISS] msm DRM driver not detected in sysfs"
+fi
+
+drm_found=0
+for entry in "$SYS/class/drm"/card[0-9]* "$SYS/class/drm"/renderD[0-9]*; do
+    [ -e "$entry" ] || continue
+    node=$(basename "$entry")
+    case "$node" in
+        *-*) continue ;;
+    esac
+    drm_found=1
+    drv="unbound"
+    if [ -L "$entry/device/driver" ]; then
+        drv_path=$(readlink -f "$entry/device/driver" 2>/dev/null || true)
+        [ -n "$drv_path" ] && drv=$(basename "$drv_path")
+    fi
+    dev_path="$DEV/dri/$node"
+    access_msg="missing"
+    if [ -c "$dev_path" ]; then
+        if [ -r "$dev_path" ] && [ -w "$dev_path" ]; then
+            access_msg="rw"
+        else
+            access_msg="no-rw"
+        fi
+    fi
+    echo "  [INFO] $node: driver=$drv dev=$dev_path ($access_msg)"
+    if [ "$drv" = "msm" ] || [ "$drv" = "msm_drm" ]; then
+        has_msm_drm=1
+        case "$node" in
+            renderD*)
+                if [ -c "$dev_path" ] && [ -r "$dev_path" ] && [ -w "$dev_path" ]; then
+                    has_render_node=1
+                fi
+                ;;
+        esac
+    fi
+done
+[ "$drm_found" -eq 0 ] && echo "  [MISS] no /sys/class/drm/card* or renderD* devices found"
+
+v4l_found=0
+for v in "$SYS/class/video4linux"/video*; do
+    [ -e "$v" ] || continue
+    v4l_found=1
+    vname=$(basename "$v")
+    vlabel=$(cat "$v/name" 2>/dev/null || echo "unknown")
+    vdrv="unknown"
+    if [ -L "$v/device/driver" ]; then
+        vdrv_path=$(readlink -f "$v/device/driver" 2>/dev/null || true)
+        [ -n "$vdrv_path" ] && vdrv=$(basename "$vdrv_path")
+    fi
+    echo "  [INFO] $vname: name='$vlabel' driver=$vdrv dev=$DEV/$vname"
+    case "$vdrv:$vlabel" in
+        *iris*|*IRIS*|*venus*) has_iris_v4l2=1 ;;
+    esac
+done
+[ "$v4l_found" -eq 0 ] && echo "  [INFO] no /sys/class/video4linux/video* codec nodes present"
+
+# 3. Firmware check (proprietary firmware is NOT committed to the repo)
+echo ""
+echo "[3] Adreno Firmware (gen80100_sqe.fw)"
+sqe_path=""
+for cand in qcom/gen80100_sqe.fw gen80100_sqe.fw; do
+    if found=$(find_fw_file "$cand"); then
+        sqe_path=$found
+        has_sqe_fw=1
+        break
+    fi
+done
+if [ "$has_sqe_fw" -eq 1 ]; then
+    sz=$(wc -c < "$sqe_path" 2>/dev/null || echo "?")
+    echo "  [OK]   gen80100_sqe.fw found: $sqe_path ($sz bytes)"
+else
+    echo "  [MISS] gen80100_sqe.fw not found in $(fw_search_dirs | tr '\n' ' ')"
+fi
+
+for d in $(fw_search_dirs); do
+    [ -d "$d" ] || continue
+    extra=$(find "$d/" -maxdepth 4 \( -name '*gen80100*' -o -name '*vpu*' -o -name '*iris*' \) 2>/dev/null | head -n 10)
+    if [ -n "$extra" ]; then
+        printf '%s\n' "$extra" | while IFS= read -r f; do
+            echo "  [INFO] firmware present: $f"
+        done
+    fi
+done
+
+# 4. Freedreno / Turnip / Lavapipe user-space stack
+echo ""
+echo "[4] Freedreno / Turnip GL & Vulkan Stack"
+for root_prefix in "$ALPINE" ""; do
+    label="native"
+    [ -n "$root_prefix" ] && label="alpine($root_prefix)"
+    [ -d "${root_prefix}/usr" ] || continue
+
+    if [ -e "${root_prefix}/usr/lib/dri/msm_dri.so" ]; then
+        echo "  [OK]   $label Freedreno Gallium DRI: ${root_prefix}/usr/lib/dri/msm_dri.so"
+        has_freedreno_gl=1
+    else
+        echo "  [MISS] $label Freedreno Gallium DRI (usr/lib/dri/msm_dri.so) missing"
+    fi
+
+    vk_turnip=0
+    for icd in "${root_prefix}"/usr/share/vulkan/icd.d/freedreno_icd*.json; do
+        if [ -f "$icd" ]; then
+            echo "  [OK]   $label Turnip Vulkan ICD: $icd"
+            vk_turnip=1
+            has_turnip_vk=1
+        fi
+    done
+    [ "$vk_turnip" -eq 0 ] && echo "  [MISS] $label Turnip Vulkan ICD (freedreno_icd*.json) missing"
+
+    for icd in "${root_prefix}"/usr/share/vulkan/icd.d/lvp_icd*.json; do
+        if [ -f "$icd" ]; then
+            echo "  [INFO] $label Lavapipe SW Vulkan ICD: $icd"
+        fi
+    done
+done
+
+if vk_out=$(run_alpine_cmd vulkaninfo --summary 2>&1); then
+    echo "  [INFO] vulkaninfo --summary:"
+    printf '%s\n' "$vk_out" | grep -E 'GPU id|deviceName|driverName|driverInfo|apiVersion' | head -n 12 | sed 's/^/         /'
+else
+    echo "  [INFO] vulkaninfo unavailable or failed in current environment"
+fi
+
+if [ -n "${DISPLAY:-}" ]; then
+    if glx_out=$(run_alpine_cmd glxinfo -B 2>&1); then
+        echo "  [INFO] glxinfo -B:"
+        printf '%s\n' "$glx_out" | grep -E 'OpenGL vendor|OpenGL renderer|OpenGL version|direct rendering' | head -n 8 | sed 's/^/         /'
+    else
+        echo "  [INFO] GLX not active or glxinfo unavailable (expected when Xorg has no GLX)"
+    fi
+else
+    echo "  [INFO] DISPLAY unset; skipping live glxinfo check"
+fi
+
+# 5. XFCE & Moonlight Safe Fallback Check
+echo ""
+echo "[5] XFCE & Moonlight Safe Fallback Check"
+xorg_conf="$ETC/X11/xorg.conf.d/20-yoga.conf"
+if [ -r "$xorg_conf" ]; then
+    if grep -Eq 'Driver[[:space:]]+"modesetting"' "$xorg_conf" && grep -Eq 'Option[[:space:]]+"AccelMethod"[[:space:]]+"none"' "$xorg_conf"; then
+        safe_xorg_fallback=1
+        echo "  [OK]   $xorg_conf sets modesetting + AccelMethod \"none\" (safe XFCE fallback)"
+    else
+        echo "  [INFO] $xorg_conf present (custom/accelerated Xorg config)"
+    fi
+else
+    echo "  [INFO] $xorg_conf not found"
+fi
+
+if [ -r "$MOONLIGHT" ]; then
+    if grep -Eq 'QT_QUICK_BACKEND(=|[[:space:]]+)software' "$MOONLIGHT"; then
+        moonlight_sw_forced=1
+        echo "  [OK]   $MOONLIGHT forces QT_QUICK_BACKEND=software (safe CPU fallback)"
+    else
+        echo "  [INFO] $MOONLIGHT does not force QT_QUICK_BACKEND=software"
+    fi
+else
+    echo "  [INFO] $MOONLIGHT not installed"
+fi
+
+echo ""
+echo "=== Summary ==="
+if [ "$has_msm_drm" -eq 1 ] && [ "$has_render_node" -eq 1 ] && [ "$has_sqe_fw" -eq 1 ] && \
+   { [ "$has_freedreno_gl" -eq 1 ] || [ "$has_turnip_vk" -eq 1 ]; }; then
+    echo "STATUS: HW_ACCEL_READY (msm DRM=$has_msm_drm, render=$has_render_node, sqe_fw=$has_sqe_fw, gl=$has_freedreno_gl, vk=$has_turnip_vk, iris_v4l2=$has_iris_v4l2)"
+    exit 0
+fi
+
+echo "STATUS: SAFE_SOFTWARE_FALLBACK (msm DRM=$has_msm_drm, render=$has_render_node, sqe_fw=$has_sqe_fw, gl=$has_freedreno_gl, vk=$has_turnip_vk, iris_v4l2=$has_iris_v4l2)"
+echo "  XFCE safe modesetting/none=$safe_xorg_fallback; Moonlight software backend=$moonlight_sw_forced"
+if [ "$require_hw" -eq 1 ]; then
+    exit 1
+fi
+exit 0
