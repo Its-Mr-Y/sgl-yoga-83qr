@@ -1,0 +1,865 @@
+#!/bin/sh
+# sgl-power: Power-management CLI & profile daemon for Lenovo Yoga Slim 7x Gen 11 (83QR / Mahua)
+#
+# Usage:
+#   sgl-power ultra-battery|balanced|performance|auto|status|daemon [--if-changed] [--quiet]
+
+set -u
+
+CONF_FILE=${SGL_POWER_CONF:-/etc/default/sgl-power}
+SYS_ROOT=${SGL_POWER_SYS_ROOT:-/sys}
+PROC_ROOT=${SGL_POWER_PROC_ROOT:-/proc}
+RUN_DIR=${SGL_POWER_RUN_DIR:-/run/sgl-power}
+DEBUGFS_ROOT=${SGL_POWER_DEBUGFS:-$SYS_ROOT/kernel/debug}
+
+SGL_POWER_AC_PROFILE=${SGL_POWER_AC_PROFILE:-balanced}
+SGL_POWER_BAT_PROFILE=${SGL_POWER_BAT_PROFILE:-ultra-battery}
+SGL_POWER_OLED_CAP_ULTRA=${SGL_POWER_OLED_CAP_ULTRA:-45}
+SGL_POWER_OLED_CAP_BALANCED=${SGL_POWER_OLED_CAP_BALANCED:-80}
+SGL_POWER_USB_DELAY_ULTRA=${SGL_POWER_USB_DELAY_ULTRA:-1000}
+SGL_POWER_USB_DELAY_BALANCED=${SGL_POWER_USB_DELAY_BALANCED:-2000}
+SGL_POWER_POLL_INTERVAL=${SGL_POWER_POLL_INTERVAL:-60}
+
+load_conf() {
+    if [ -r "$CONF_FILE" ]; then
+        # shellcheck disable=SC1090
+        . "$CONF_FILE"
+    fi
+    case "${SGL_POWER_POLL_INTERVAL:-}" in
+        ''|*[!0-9]*)
+            printf 'sgl-power: invalid SGL_POWER_POLL_INTERVAL, defaulting to 60\n' >&2
+            SGL_POWER_POLL_INTERVAL=60
+            ;;
+        *)
+            if [ "$SGL_POWER_POLL_INTERVAL" -lt 1 ]; then
+                printf 'sgl-power: invalid SGL_POWER_POLL_INTERVAL, defaulting to 60\n' >&2
+                SGL_POWER_POLL_INTERVAL=60
+            fi
+            ;;
+    esac
+}
+
+load_conf
+
+QUIET=0
+IF_CHANGED=0
+APPLIED_COUNT=0
+SKIPPED_COUNT=0
+FAILED_COUNT=0
+RUNNING=1
+
+log() {
+    [ "$QUIET" -eq 1 ] && return 0
+    printf '%s\n' "$*"
+}
+
+warn() {
+    printf 'sgl-power: %s\n' "$*" >&2
+}
+
+is_uint() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+is_int() {
+    case "${1#-}" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+read_line() {
+    [ -r "$1" ] || return 1
+    IFS= read -r _val < "$1" 2>/dev/null || [ -n "${_val:-}" ] || return 1
+    printf '%s' "$_val"
+}
+
+write_knob() {
+    _path=$1
+    _val=$2
+    if [ ! -e "$_path" ]; then
+        SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+        return 1
+    fi
+    if [ ! -w "$_path" ]; then
+        SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+        return 1
+    fi
+    if printf '%s' "$_val" > "$_path" 2>/dev/null; then
+        APPLIED_COUNT=$((APPLIED_COUNT + 1))
+        return 0
+    fi
+    FAILED_COUNT=$((FAILED_COUNT + 1))
+    return 1
+}
+
+ensure_run_dir() {
+    [ -d "$RUN_DIR" ] || mkdir -p "$RUN_DIR" 2>/dev/null || true
+}
+
+run_locked() {
+    ensure_run_dir
+    if [ -d "$RUN_DIR" ] && [ -w "$RUN_DIR" ] && command -v flock >/dev/null 2>&1; then
+        _rc=0
+        (
+            flock -x 9 || exit 1
+            "$@"
+        ) 9>"$RUN_DIR/lock" || _rc=$?
+        return "$_rc"
+    fi
+    "$@"
+}
+
+find_battery() {
+    if [ -d "$SYS_ROOT/class/power_supply/qcom-battmgr-bat" ]; then
+        printf '%s' "$SYS_ROOT/class/power_supply/qcom-battmgr-bat"
+        return 0
+    fi
+    for _ps in "$SYS_ROOT"/class/power_supply/*; do
+        [ -d "$_ps" ] || continue
+        _t=$(read_line "$_ps/type" 2>/dev/null || true)
+        if [ "$_t" = "Battery" ]; then
+            printf '%s' "$_ps"
+            return 0
+        fi
+    done
+    return 1
+}
+
+detect_power_source() {
+    _found_online=0
+    for _ps in "$SYS_ROOT"/class/power_supply/*; do
+        [ -d "$_ps" ] || continue
+        _t=$(read_line "$_ps/type" 2>/dev/null || true)
+        [ "$_t" = "Battery" ] && continue
+        if [ -r "$_ps/online" ]; then
+            _found_online=1
+            _on=$(read_line "$_ps/online" 2>/dev/null || true)
+            if [ "$_on" = "1" ]; then
+                printf 'ac'
+                return 0
+            fi
+        fi
+    done
+    if [ "$_found_online" -eq 0 ]; then
+        _bat=$(find_battery 2>/dev/null || true)
+        if [ -n "$_bat" ]; then
+            _st=$(read_line "$_bat/status" 2>/dev/null || true)
+            case "$_st" in
+                Charging|Full)
+                    printf 'ac'
+                    return 0
+                    ;;
+            esac
+        fi
+    fi
+    printf 'battery'
+}
+
+find_iw() {
+    if command -v iw >/dev/null 2>&1; then
+        command -v iw
+        return 0
+    fi
+    if [ -x /usr/sbin/iw ]; then
+        printf '/usr/sbin/iw'
+        return 0
+    fi
+    if [ -x /sbin/iw ]; then
+        printf '/sbin/iw'
+        return 0
+    fi
+    return 1
+}
+
+get_wifi_ifaces() {
+    for _net in "$SYS_ROOT"/class/net/*; do
+        [ -d "$_net" ] || continue
+        if [ -d "$_net/wireless" ] || [ -e "$_net/phy80211" ]; then
+            basename "$_net"
+        fi
+    done
+}
+
+is_usb_hid() {
+    _dev=$1
+    for _cls in "$_dev":*/bInterfaceClass; do
+        [ -r "$_cls" ] || continue
+        _val=$(read_line "$_cls" 2>/dev/null || true)
+        if [ "$_val" = "03" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+apply_cpufreq() {
+    _gov_prefs=$1
+    _max_pct=$2
+    for _pol in "$SYS_ROOT"/devices/system/cpu/cpufreq/policy*; do
+        [ -d "$_pol" ] || continue
+        _avail=$(read_line "$_pol/scaling_available_governors" 2>/dev/null || true)
+        _chosen=""
+        for _g in $_gov_prefs; do
+            case " $_avail " in
+                *" $_g "*)
+                    _chosen=$_g
+                    break
+                    ;;
+            esac
+        done
+        if [ -n "$_chosen" ]; then
+            write_knob "$_pol/scaling_governor" "$_chosen" >/dev/null || true
+        fi
+
+        _cmin=$(read_line "$_pol/cpuinfo_min_freq" 2>/dev/null || true)
+        _cmax=$(read_line "$_pol/cpuinfo_max_freq" 2>/dev/null || true)
+        if is_uint "$_cmin" && is_uint "$_cmax" && [ "$_cmax" -gt 0 ]; then
+            if [ "$_max_pct" -ge 100 ]; then
+                _target=$_cmax
+            else
+                _target=$((_cmax * _max_pct / 100))
+                [ "$_target" -lt "$_cmin" ] && _target=$_cmin
+                [ "$_target" -gt "$_cmax" ] && _target=$_cmax
+            fi
+            write_knob "$_pol/scaling_max_freq" "$_target" >/dev/null || true
+        fi
+    done
+
+    for _dis in "$SYS_ROOT"/devices/system/cpu/cpu*/cpuidle/state*/disable; do
+        [ -e "$_dis" ] || continue
+        write_knob "$_dis" "0" >/dev/null || true
+    done
+}
+
+apply_pcie_aspm() {
+    _policy_prefs=$1
+    _pci_ctrl=$2
+    _aspm_file="$SYS_ROOT/module/pcie_aspm/parameters/policy"
+    if [ -r "$_aspm_file" ]; then
+        _raw=$(read_line "$_aspm_file" 2>/dev/null || true)
+        _clean=$(printf '%s' "$_raw" | tr -d '[]')
+        _chosen=""
+        for _p in $_policy_prefs; do
+            case " $_clean " in
+                *" $_p "*)
+                    _chosen=$_p
+                    break
+                    ;;
+            esac
+        done
+        if [ -n "$_chosen" ]; then
+            write_knob "$_aspm_file" "$_chosen" >/dev/null || true
+        fi
+    else
+        SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+    fi
+
+    for _pci in "$SYS_ROOT"/bus/pci/devices/*; do
+        [ -d "$_pci" ] || continue
+        write_knob "$_pci/power/control" "$_pci_ctrl" >/dev/null || true
+    done
+}
+
+apply_nvme() {
+    _latency_us=$1
+    _ctrl=$2
+    write_knob "$SYS_ROOT/module/nvme_core/parameters/default_ps_max_latency_us" "$_latency_us" >/dev/null || true
+    for _nvme in "$SYS_ROOT"/class/nvme/nvme*; do
+        [ -d "$_nvme" ] || continue
+        write_knob "$_nvme/device/power/control" "$_ctrl" >/dev/null || true
+    done
+}
+
+apply_wifi() {
+    _mode=$1
+    _iw=$(find_iw 2>/dev/null || true)
+    if [ -z "$_iw" ]; then
+        SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+        return 0
+    fi
+    for _iface in $(get_wifi_ifaces); do
+        if "$_iw" dev "$_iface" set power_save "$_mode" >/dev/null 2>&1; then
+            APPLIED_COUNT=$((APPLIED_COUNT + 1))
+        else
+            FAILED_COUNT=$((FAILED_COUNT + 1))
+        fi
+    done
+}
+
+apply_usb() {
+    _ctrl=$1
+    _delay_ms=$2
+    _skip_hid=$3
+    _mod_sec=-1
+    if is_uint "$_delay_ms" && [ "$_ctrl" = "auto" ]; then
+        _mod_sec=$(((_delay_ms + 999) / 1000))
+    fi
+    write_knob "$SYS_ROOT/module/usbcore/parameters/autosuspend" "$_mod_sec" >/dev/null || true
+
+    for _usb in "$SYS_ROOT"/bus/usb/devices/*; do
+        [ -d "$_usb" ] || continue
+        case "$(basename "$_usb")" in
+            *:*) continue ;;
+        esac
+        [ -d "$_usb/power" ] || continue
+        if [ "$_skip_hid" -eq 1 ] && is_usb_hid "$_usb"; then
+            write_knob "$_usb/power/control" "on" >/dev/null || true
+            continue
+        fi
+        if is_uint "$_delay_ms" && [ "$_ctrl" = "auto" ]; then
+            write_knob "$_usb/power/autosuspend_delay_ms" "$_delay_ms" >/dev/null || true
+        fi
+        write_knob "$_usb/power/control" "$_ctrl" >/dev/null || true
+    done
+}
+
+apply_oled_cap() {
+    _max_pct=$1
+    is_uint "$_max_pct" || return 0
+    [ "$_max_pct" -ge 100 ] && return 0
+    [ "$_max_pct" -le 0 ] && return 0
+
+    for _bl in "$SYS_ROOT"/class/backlight/*; do
+        [ -d "$_bl" ] || continue
+        _now=$(read_line "$_bl/brightness" 2>/dev/null || true)
+        _max=$(read_line "$_bl/max_brightness" 2>/dev/null || true)
+        if ! is_uint "$_now" || ! is_uint "$_max" || [ "$_max" -le 0 ]; then
+            SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+            continue
+        fi
+        _cap=$((_max * _max_pct / 100))
+        _floor=$((_max / 50))
+        [ "$_floor" -lt 1 ] && _floor=1
+        [ "$_cap" -lt "$_floor" ] && _cap=$_floor
+        if [ "$_now" -gt "$_cap" ]; then
+            write_knob "$_bl/brightness" "$_cap" >/dev/null || true
+        fi
+    done
+}
+
+apply_vm_wq() {
+    _dirty_cs=$1
+    _laptop=$2
+    _wq_pe=$3
+    write_knob "$PROC_ROOT/sys/vm/dirty_writeback_centisecs" "$_dirty_cs" >/dev/null || true
+    write_knob "$PROC_ROOT/sys/vm/laptop_mode" "$_laptop" >/dev/null || true
+    write_knob "$SYS_ROOT/module/workqueue/parameters/power_efficient" "$_wq_pe" >/dev/null || true
+}
+
+write_state_file() {
+    _target=$1
+    _value=$2
+    _tmp=$(mktemp "$_target.XXXXXX" 2>/dev/null || printf '%s.tmp.%s' "$_target" "$$")
+    if printf '%s\n' "$_value" > "$_tmp" 2>/dev/null && mv -f "$_tmp" "$_target" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$_tmp" 2>/dev/null || true
+    return 1
+}
+
+record_state() {
+    _profile=$1
+    _src=$2
+    ensure_run_dir
+    if [ -w "$RUN_DIR" ]; then
+        write_state_file "$RUN_DIR/profile" "$_profile" || true
+        write_state_file "$RUN_DIR/power-source" "$_src" || true
+    fi
+}
+
+apply_profile() {
+    _prof=$1
+    APPLIED_COUNT=0
+    SKIPPED_COUNT=0
+    FAILED_COUNT=0
+
+    case "$_prof" in
+        ultra-battery)
+            apply_cpufreq "powersave schedutil" 70
+            apply_pcie_aspm "powersupersave powersave" "auto"
+            apply_nvme "25000" "auto"
+            apply_wifi "on"
+            apply_usb "auto" "$SGL_POWER_USB_DELAY_ULTRA" 1
+            apply_oled_cap "$SGL_POWER_OLED_CAP_ULTRA"
+            apply_vm_wq "6000" "5" "Y"
+            ;;
+        balanced)
+            apply_cpufreq "schedutil ondemand conservative" 100
+            apply_pcie_aspm "powersave powersupersave default" "auto"
+            apply_nvme "5500" "auto"
+            apply_wifi "on"
+            apply_usb "auto" "$SGL_POWER_USB_DELAY_BALANCED" 1
+            apply_oled_cap "$SGL_POWER_OLED_CAP_BALANCED"
+            apply_vm_wq "1500" "2" "Y"
+            ;;
+        performance)
+            apply_cpufreq "performance schedutil" 100
+            apply_pcie_aspm "performance default" "on"
+            apply_nvme "0" "on"
+            apply_wifi "off"
+            apply_usb "on" "" 0
+            apply_oled_cap 100
+            apply_vm_wq "500" "0" "N"
+            ;;
+        *)
+            warn "unknown profile: $_prof"
+            return 2
+            ;;
+    esac
+
+    _src=$(detect_power_source)
+    record_state "$_prof" "$_src"
+    log "Applied profile '$_prof' (source: $_src, applied: $APPLIED_COUNT, skipped: $SKIPPED_COUNT, failed: $FAILED_COUNT)"
+}
+
+run_auto() {
+    _src=$(detect_power_source)
+    if [ "$IF_CHANGED" -eq 1 ] && [ -r "$RUN_DIR/power-source" ]; then
+        _prev=$(read_line "$RUN_DIR/power-source" 2>/dev/null || true)
+        if [ "$_prev" = "$_src" ] && [ -r "$RUN_DIR/profile" ]; then
+            return 0
+        fi
+    fi
+
+    if [ "$_src" = "ac" ]; then
+        apply_profile "$SGL_POWER_AC_PROFILE"
+    else
+        apply_profile "$SGL_POWER_BAT_PROFILE"
+    fi
+}
+
+fmt_scaled() {
+    awk -v v="$1" -v s="$2" -v p="$3" 'BEGIN { printf "%.*f", p, v / s }'
+}
+
+uptime_secs() {
+    if [ -r "$PROC_ROOT/uptime" ]; then
+        read -r _up _ < "$PROC_ROOT/uptime" 2>/dev/null || true
+        printf '%s' "${_up:-0}"
+    else
+        printf '0'
+    fi
+}
+
+print_qcom_stat_file() {
+    _label=$1
+    _file=$2
+    _up=$3
+    _cnt=""
+    _dur=""
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        case "$_line" in
+            *count:*|*Count:*)
+                _cnt=${_line##*:}
+                _cnt=$(printf '%s' "$_cnt" | tr -d ' \t')
+                ;;
+            *"Accumulated Duration:"*|*"accumulated_duration:"*)
+                _dur=${_line##*:}
+                _dur=$(printf '%s' "$_dur" | tr -d ' \t')
+                ;;
+        esac
+    done < "$_file"
+
+    if is_uint "$_cnt" && is_uint "$_dur"; then
+        _sec=$(awk -v d="$_dur" 'BEGIN { printf "%.2f", d / 19200000.0 }')
+        if awk -v u="$_up" 'BEGIN { exit !(u > 0) }'; then
+            _pct=$(awk -v d="$_dur" -v u="$_up" 'BEGIN { printf "%.1f", (d / 19200000.0) / u * 100.0 }')
+            printf '  %-8s count=%-8s residency=%ss (%s%% of uptime)\n' "$_label" "$_cnt" "$_sec" "$_pct"
+        else
+            printf '  %-8s count=%-8s residency=%ss\n' "$_label" "$_cnt" "$_sec"
+        fi
+    else
+        _summary=$(tr '\n\t' '  ' < "$_file" | sed 's/  */ /g; s/^ //; s/ $//')
+        printf '  %-8s %s\n' "$_label" "$_summary"
+    fi
+}
+
+status_battery() {
+    printf 'Power Supply:\n'
+    _ac_list=""
+    for _ps in "$SYS_ROOT"/class/power_supply/*; do
+        [ -d "$_ps" ] || continue
+        _t=$(read_line "$_ps/type" 2>/dev/null || true)
+        [ "$_t" = "Battery" ] && continue
+        if [ -r "$_ps/online" ]; then
+            _on=$(read_line "$_ps/online" 2>/dev/null || true)
+            _name=$(basename "$_ps")
+            _state="offline"
+            [ "$_on" = "1" ] && _state="online"
+            _ac_list="${_ac_list:+$_ac_list, }$_name=$_state"
+        fi
+    done
+    [ -n "$_ac_list" ] && printf '  AC/USB:  %s\n' "$_ac_list"
+
+    _bat=$(find_battery 2>/dev/null || true)
+    if [ -z "$_bat" ]; then
+        printf '  Battery: not detected\n'
+        return 0
+    fi
+
+    _bname=$(basename "$_bat")
+    _cap=$(read_line "$_bat/capacity" 2>/dev/null || true)
+    _st=$(read_line "$_bat/status" 2>/dev/null || true)
+    _pnow=$(read_line "$_bat/power_now" 2>/dev/null || true)
+    _vnow=$(read_line "$_bat/voltage_now" 2>/dev/null || true)
+    _cnow=$(read_line "$_bat/current_now" 2>/dev/null || true)
+    _enow=$(read_line "$_bat/energy_now" 2>/dev/null || true)
+    _efull=$(read_line "$_bat/energy_full" 2>/dev/null || true)
+    _temp=$(read_line "$_bat/temp" 2>/dev/null || true)
+    _cyc=$(read_line "$_bat/cycle_count" 2>/dev/null || true)
+
+    _watt_uw=""
+    if is_int "${_pnow:-}"; then
+        _watt_uw=${_pnow#-}
+    elif is_int "${_vnow:-}" && is_int "${_cnow:-}"; then
+        _va=${_vnow#-}
+        _ca=${_cnow#-}
+        _watt_uw=$(awk -v v="$_va" -v c="$_ca" 'BEGIN { printf "%.0f", (v * c) / 1000000.0 }')
+    fi
+
+    _watt_str="n/a"
+    if is_uint "${_watt_uw:-}" && [ "$_watt_uw" -gt 0 ]; then
+        _watt_str="$(fmt_scaled "$_watt_uw" 1000000 2) W"
+    elif is_uint "${_watt_uw:-}"; then
+        _watt_str="0.00 W"
+    fi
+
+    printf '  Battery: %s  %s%% (%s)  power=%s\n' "$_bname" "${_cap:-?}" "${_st:-unknown}" "$_watt_str"
+
+    _extra=""
+    if is_uint "${_vnow:-}"; then
+        _extra="voltage=$(fmt_scaled "$_vnow" 1000000 2)V"
+    fi
+    if is_int "${_cnow:-}"; then
+        _extra="${_extra:+$_extra  }current=$(fmt_scaled "${_cnow#-}" 1000000 2)A"
+    fi
+    if is_uint "${_enow:-}" && is_uint "${_efull:-}" && [ "$_efull" -gt 0 ]; then
+        _extra="${_extra:+$_extra  }energy=$(fmt_scaled "$_enow" 1000000 1)/$(fmt_scaled "$_efull" 1000000 1)Wh"
+        if is_uint "${_watt_uw:-}" && [ "$_watt_uw" -gt 0 ]; then
+            if [ "$_st" = "Charging" ]; then
+                _rem_uw=$((_efull - _enow))
+                _lbl="full in"
+            else
+                _rem_uw=$_enow
+                _lbl="remaining"
+            fi
+            [ "$_rem_uw" -lt 0 ] && _rem_uw=0
+            _mins=$((_rem_uw * 60 / _watt_uw))
+            _extra="$_extra  $_lbl=$((_mins / 60))h $((_mins % 60))m"
+        fi
+    fi
+    if is_int "${_temp:-}"; then
+        _extra="${_extra:+$_extra  }temp=$(fmt_scaled "$_temp" 10 1)C"
+    fi
+    if is_uint "${_cyc:-}"; then
+        _extra="${_extra:+$_extra  }cycles=$_cyc"
+    fi
+    if [ -n "$_extra" ]; then
+        printf '  Details: %s\n' "$_extra"
+    fi
+    return 0
+}
+
+status_rpmh() {
+    printf 'QCOM RPMH Residency:\n'
+    _up=$(uptime_secs)
+    _found=0
+    _qdir="$DEBUGFS_ROOT/qcom_stats"
+
+    if [ -d "$_qdir" ]; then
+        if [ ! -r "$_qdir" ]; then
+            printf '  unavailable (%s requires root)\n' "$_qdir"
+            return 0
+        fi
+        for _stat in cxsd aosd ddr; do
+            if [ -r "$_qdir/$_stat" ]; then
+                print_qcom_stat_file "$_stat" "$_qdir/$_stat" "$_up"
+                _found=1
+            fi
+        done
+        for _sub in "$_qdir"/*; do
+            [ -r "$_sub" ] || continue
+            _bn=$(basename "$_sub")
+            case "$_bn" in
+                cxsd|aosd|ddr) continue ;;
+            esac
+            [ -f "$_sub" ] || continue
+            print_qcom_stat_file "$_bn" "$_sub" "$_up"
+            _found=1
+        done
+        [ "$_found" -eq 1 ] && return 0
+    fi
+
+    for _pdev in "$SYS_ROOT"/devices/platform/*qcom_stats*; do
+        [ -d "$_pdev" ] || continue
+        for _stat in cxsd aosd ddr; do
+            if [ -r "$_pdev/$_stat" ]; then
+                print_qcom_stat_file "$_stat" "$_pdev/$_stat" "$_up"
+                _found=1
+            fi
+        done
+    done
+
+    if [ "$_found" -eq 0 ]; then
+        printf '  unavailable (mount debugfs and enable CONFIG_QCOM_STATS=y)\n'
+    fi
+}
+
+status_cpu() {
+    printf 'CPU Clusters:\n'
+    _idle_gov=$(read_line "$SYS_ROOT/devices/system/cpu/cpuidle/current_governor" 2>/dev/null || true)
+    [ -n "$_idle_gov" ] && printf '  cpuidle governor: %s\n' "$_idle_gov"
+    _any=0
+    for _pol in "$SYS_ROOT"/devices/system/cpu/cpufreq/policy*; do
+        [ -d "$_pol" ] || continue
+        _any=1
+        _name=$(basename "$_pol")
+        _cpus=$(read_line "$_pol/related_cpus" 2>/dev/null || true)
+        _gov=$(read_line "$_pol/scaling_governor" 2>/dev/null || true)
+        _cur=$(read_line "$_pol/scaling_cur_freq" 2>/dev/null || true)
+        _smax=$(read_line "$_pol/scaling_max_freq" 2>/dev/null || true)
+        _cmax=$(read_line "$_pol/cpuinfo_max_freq" 2>/dev/null || true)
+        _cur_m="?"
+        _smax_m="?"
+        _cmax_m="?"
+        is_uint "${_cur:-}" && _cur_m=$((_cur / 1000))
+        is_uint "${_smax:-}" && _smax_m=$((_smax / 1000))
+        is_uint "${_cmax:-}" && _cmax_m=$((_cmax / 1000))
+        printf '  %-9s cpus=[%s]  gov=%-11s  cur=%s MHz  cap=%s/%s MHz\n' \
+            "$_name" "${_cpus:-?}" "${_gov:-?}" "$_cur_m" "$_smax_m" "$_cmax_m"
+    done
+    if [ "$_any" -eq 0 ]; then
+        printf '  cpufreq sysfs unavailable\n'
+    fi
+    return 0
+}
+
+status_pcie_nvme() {
+    printf 'PCIe & NVMe:\n'
+    _aspm=$(read_line "$SYS_ROOT/module/pcie_aspm/parameters/policy" 2>/dev/null || true)
+    _pci_auto=0
+    _pci_on=0
+    for _pci in "$SYS_ROOT"/bus/pci/devices/*; do
+        [ -r "$_pci/power/control" ] || continue
+        _c=$(read_line "$_pci/power/control" 2>/dev/null || true)
+        if [ "$_c" = "auto" ]; then
+            _pci_auto=$((_pci_auto + 1))
+        else
+            _pci_on=$((_pci_on + 1))
+        fi
+    done
+    printf '  PCIe ASPM: %s  (runtime_pm: %d auto, %d on)\n' "${_aspm:-unavailable}" "$_pci_auto" "$_pci_on"
+
+    _apst=$(read_line "$SYS_ROOT/module/nvme_core/parameters/default_ps_max_latency_us" 2>/dev/null || true)
+    _nvme_found=0
+    for _nvme in "$SYS_ROOT"/class/nvme/nvme*; do
+        [ -d "$_nvme" ] || continue
+        _nvme_found=1
+        _nn=$(basename "$_nvme")
+        _mod=$(read_line "$_nvme/model" 2>/dev/null || true)
+        _ctrl=$(read_line "$_nvme/device/power/control" 2>/dev/null || true)
+        _rst=$(read_line "$_nvme/device/power/runtime_status" 2>/dev/null || true)
+        printf '  NVMe %-5s %s  apst_max_lat=%sus  pm=%s (%s)\n' \
+            "$_nn" "${_mod:-device}" "${_apst:-?}" "${_ctrl:-?}" "${_rst:-?}"
+    done
+    if [ "$_nvme_found" -eq 0 ]; then
+        printf '  NVMe:      none detected (apst_max_lat=%sus)\n' "${_apst:-unavailable}"
+    fi
+    return 0
+}
+
+status_wifi_usb_oled() {
+    printf 'Wi-Fi, USB & OLED:\n'
+    _iw=$(find_iw 2>/dev/null || true)
+    _wfound=0
+    for _iface in $(get_wifi_ifaces); do
+        _wfound=1
+        _ps="unknown"
+        if [ -n "$_iw" ]; then
+            _out=$("$_iw" dev "$_iface" get power_save 2>/dev/null || true)
+            case "$_out" in
+                *on*|*On*|*ON*) _ps="on" ;;
+                *off*|*Off*|*OFF*) _ps="off" ;;
+                *) [ -n "$_out" ] && _ps=$_out ;;
+            esac
+        fi
+        printf '  Wi-Fi:     %s power_save=%s\n' "$_iface" "$_ps"
+    done
+    [ "$_wfound" -eq 0 ] && printf '  Wi-Fi:     no wireless interface detected\n'
+
+    _uauto=0
+    _uon=0
+    _ususp=0
+    for _usb in "$SYS_ROOT"/bus/usb/devices/*; do
+        [ -d "$_usb" ] || continue
+        case "$(basename "$_usb")" in
+            *:*) continue ;;
+        esac
+        [ -r "$_usb/power/control" ] || continue
+        _uc=$(read_line "$_usb/power/control" 2>/dev/null || true)
+        if [ "$_uc" = "auto" ]; then
+            _uauto=$((_uauto + 1))
+        else
+            _uon=$((_uon + 1))
+        fi
+        _us=$(read_line "$_usb/power/runtime_status" 2>/dev/null || true)
+        [ "$_us" = "suspended" ] && _ususp=$((_ususp + 1))
+    done
+    _udef=$(read_line "$SYS_ROOT/module/usbcore/parameters/autosuspend" 2>/dev/null || true)
+    printf '  USB PM:    %d auto, %d on (%d suspended)  usbcore.autosuspend=%ss\n' \
+        "$_uauto" "$_uon" "$_ususp" "${_udef:-?}"
+
+    _bl_found=0
+    for _bl in "$SYS_ROOT"/class/backlight/*; do
+        [ -d "$_bl" ] || continue
+        _bl_found=1
+        _bn=$(basename "$_bl")
+        _now=$(read_line "$_bl/brightness" 2>/dev/null || true)
+        _max=$(read_line "$_bl/max_brightness" 2>/dev/null || true)
+        _pct="?"
+        if is_uint "${_now:-}" && is_uint "${_max:-}" && [ "$_max" -gt 0 ]; then
+            _pct="$((_now * 100 / _max))%"
+        fi
+        printf '  OLED:      %s %s/%s (%s)\n' "$_bn" "${_now:-?}" "${_max:-?}" "$_pct"
+    done
+    if [ "$_bl_found" -eq 0 ]; then
+        printf '  OLED:      no backlight device detected\n'
+    fi
+    return 0
+}
+
+show_status() {
+    _prof=$(read_line "$RUN_DIR/profile" 2>/dev/null || printf 'unmanaged')
+    _src=$(detect_power_source)
+    printf 'sgl-power status\n'
+    printf 'Profile:   %s (power source: %s; AC->%s, BAT->%s)\n' \
+        "$_prof" "$_src" "$SGL_POWER_AC_PROFILE" "$SGL_POWER_BAT_PROFILE"
+    printf 'OLED Caps: ultra-battery=%s%%, balanced=%s%%, performance=uncapped\n' \
+        "$SGL_POWER_OLED_CAP_ULTRA" "$SGL_POWER_OLED_CAP_BALANCED"
+    status_battery
+    status_rpmh
+    status_cpu
+    status_pcie_nvme
+    status_wifi_usb_oled
+}
+
+SLEEP_PID=""
+RELOAD_REQUESTED=0
+
+stop_daemon() {
+    RUNNING=0
+    if [ -n "$SLEEP_PID" ]; then
+        kill "$SLEEP_PID" 2>/dev/null || true
+    fi
+}
+
+hup_daemon() {
+    RELOAD_REQUESTED=1
+    if [ -n "$SLEEP_PID" ]; then
+        kill "$SLEEP_PID" 2>/dev/null || true
+    fi
+}
+
+run_daemon() {
+    SLEEP_PID=""
+    RELOAD_REQUESTED=0
+    trap stop_daemon TERM INT
+    trap hup_daemon HUP
+    IF_CHANGED=0
+    run_locked run_auto
+    IF_CHANGED=1
+    while [ "$RUNNING" -eq 1 ]; do
+        if [ "$RELOAD_REQUESTED" -eq 1 ]; then
+            RELOAD_REQUESTED=0
+            load_conf
+            IF_CHANGED=0
+            run_locked run_auto
+            IF_CHANGED=1
+            continue
+        fi
+        sleep "$SGL_POWER_POLL_INTERVAL" &
+        SLEEP_PID=$!
+        wait "$SLEEP_PID" 2>/dev/null || true
+        SLEEP_PID=""
+        [ "$RUNNING" -eq 1 ] || break
+        if [ "$RELOAD_REQUESTED" -eq 1 ]; then
+            RELOAD_REQUESTED=0
+            load_conf
+            IF_CHANGED=0
+            run_locked run_auto
+            IF_CHANGED=1
+        else
+            run_locked run_auto
+        fi
+    done
+}
+
+usage() {
+    cat <<'EOF'
+Usage: sgl-power <command> [options]
+
+Commands:
+  ultra-battery   Maximum battery life (powersave/capped CPU, ASPM powersupersave,
+                  NVMe APST 25ms, Wi-Fi PS on, USB autosuspend, 45% OLED cap)
+  balanced        Responsive daily profile (schedutil CPU, ASPM powersave,
+                  NVMe APST 5.5ms, Wi-Fi PS on, USB autosuspend sans HID, 80% OLED cap)
+  performance     Maximum performance (performance CPU, ASPM performance,
+                  NVMe APST disabled, Wi-Fi PS off, USB autosuspend off, uncapped OLED)
+  auto            Select balanced on AC or ultra-battery on battery
+  status          Report battery wattage, QCOM RPMH CXSD/AOSD residency, CPU,
+                  PCIe ASPM, NVMe APST, Wi-Fi PS, USB PM, and OLED backlight
+  daemon          Run initial auto profile and reconcile on power-source changes
+
+Options:
+  --if-changed    With 'auto', only re-apply when AC/battery source changed
+  --quiet, -q     Suppress informational output
+  --help, -h      Show this help text
+EOF
+}
+
+CMD=""
+for _arg in "$@"; do
+    case "$_arg" in
+        --if-changed) IF_CHANGED=1 ;;
+        --quiet|-q) QUIET=1 ;;
+        --help|-h) usage; exit 0 ;;
+        -*) warn "unknown option: $_arg"; usage >&2; exit 2 ;;
+        *)
+            if [ -z "$CMD" ]; then
+                CMD=$_arg
+            else
+                warn "unexpected argument: $_arg"
+                usage >&2
+                exit 2
+            fi
+            ;;
+    esac
+done
+
+case "$CMD" in
+    ultra-battery|balanced|performance)
+        run_locked apply_profile "$CMD"
+        ;;
+    auto)
+        run_locked run_auto
+        ;;
+    status)
+        show_status
+        ;;
+    daemon)
+        run_daemon
+        ;;
+    "")
+        usage >&2
+        exit 2
+        ;;
+    *)
+        warn "unknown command: $CMD"
+        usage >&2
+        exit 2
+        ;;
+esac
