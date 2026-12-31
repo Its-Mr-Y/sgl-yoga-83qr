@@ -193,11 +193,19 @@ class TestYoctoRecipes(unittest.TestCase):
                     if req.startswith("recipes-") and "/sgl-" in req:
                         self.assertTrue((META_SGL / req).is_file(), f"Missing required file {req} from {bb}")
 
-                # Verify file:// SRC_URI items exist beside the recipe.
+                # Verify file:// SRC_URI items exist beside the recipe or via FILESEXTRAPATHS.
+                extra_dirs = []
+                for m_ep in re.findall(r'FILESEXTRAPATHS:prepend\s*:=\s*"([^"]+)"', text):
+                    for part in m_ep.split(":"):
+                        part = part.strip()
+                        if part.startswith("${THISDIR}/"):
+                            extra_dirs.append((bb.parent / part[len("${THISDIR}/"):]).resolve())
+                        elif part.startswith("${THISDIR_ROOT}/"):
+                            extra_dirs.append((ROOT / part[len("${THISDIR_ROOT}/"):]).resolve())
                 for uri in re.findall(r"file://([^\s\"']+)", text):
                     if "${" in uri:
                         continue
-                    candidates = [bb.parent / "files" / uri, bb.parent / uri]
+                    candidates = [bb.parent / "files" / uri, bb.parent / uri, *(d / uri for d in extra_dirs)]
                     self.assertTrue(
                         any(c.exists() for c in candidates),
                         f"Missing SRC_URI file://{uri} for {bb}",
