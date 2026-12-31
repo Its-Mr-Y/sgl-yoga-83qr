@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Space Grade Linux — Triple USB-C External Display Overlay
+ * Target: Lenovo Yoga Slim 7x Gen 11 (83QR, Snapdragon X2 Elite X2E-80-100 Mahua)
+ * Base: Linux v7.4 Mahua-adapted glymur-lenovo-yoga-slim7x DTB
+ *
+ * Enables all three independent DisplayPort controllers wired to the laptop's
+ * three USB-C ports (mdss_dp0 -> left display-adjacent, mdss_dp1 -> left
+ * user-adjacent, mdss_dp2 -> right) alongside the internal OLED eDP panel
+ * (mdss_dp3):
+ *
+ *  1. Applies the verified upstream Linux master CoB power-grid (6fdce1f4a1)
+ *     QMP combo PHY power-rail fix on usb_0_qmpphy, usb_1_qmpphy, and
+ *     usb_2_qmpphy (v7.4 swapped 0.9 V vdda-phy-supply and 1.2 V
+ *     vdda-pll-supply on all three ports, and gave usb_2_qmpphy a 0.912 V
+ *     refgen instead of 1.2 V).
+ *  2. Enables SMB2370 PMIC@b (&smb2370_l_e2) so Port 2's eUSB2 repeater probes
+ *     and unblocks usb_2 / usb_2_qmpphy / mdss_dp2.
+ *  3. Sets snps,resume-hs-terminations on usb_0..2 (upstream commit 45cf7caf54).
+ *  4. Explicitly wires all three Type-C <-> QMP combo PHY <-> MDSS DP0..2
+ *     graph endpoints with 4-lane HBR3 (up to 8.1 Gbps/lane) link frequencies,
+ *     supporting both 3-cable SST (1 monitor/port) and 2-cable MST (2 monitors
+ *     on a Dell WD19 dock via mdss_dp0 dual pixel streams + 1 direct cable).
+ *
+ * Safety invariants preserved:
+ *  - hardware/glymur-lenovo-yoga-slim7x.dts untouched.
+ *  - TLMM GPIO 65 EC reset reservation (<65 1>) untouched.
+ *  - Zero regulator min/max microvolt mutations and zero thermal trip changes.
+ */
+/dts-v1/;
+/plugin/;
+
+/* Unblock right-side Type-C port (Port 2) repeater parent */
+&smb2370_l_e2 {
+	status = "okay";
+};
+
+/* --- Port 0 (Left, display-adjacent): USB_0 + QMP0 + MDSS_DP0 --- */
+&usb_0 {
+	snps,resume-hs-terminations;
+	/* Host-only DWC3 (CONFIG_USB_DWC3_HOST=y, USB_GADGET=n): omit usb-role-switch so ucsi_glink does not stall on -EPROBE_DEFER */
+	dr_mode = "host";
+	status = "okay";
+};
+
+&usb_0_qmpphy {
+	/* Matches upstream Glymur CoB fix: 0.912 V PHY, 1.2 V PLL, 0.936 V refgen */
+	vdda-phy-supply = <&vreg_l3f_e0>;
+	vdda-pll-supply = <&vreg_l4h_e0>;
+	refgen-supply = <&vreg_l2f_e0>;
+	mode-switch;
+	orientation-switch;
+	status = "okay";
+};
+
+&usb_dp_qmpphy_dp_in {
+	remote-endpoint = <&mdss_dp0_out>;
+};
+
+&mdss_dp0 {
+	status = "okay";
+};
+
+&mdss_dp0_out {
+	data-lanes = <0 1 2 3>;
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+	remote-endpoint = <&usb_dp_qmpphy_dp_in>;
+};
+
+/* --- Port 1 (Left, user-adjacent): USB_1 + QMP1 + MDSS_DP1 --- */
+&usb_1 {
+	snps,resume-hs-terminations;
+	/* Host-only DWC3 (CONFIG_USB_DWC3_HOST=y, USB_GADGET=n): omit usb-role-switch so ucsi_glink does not stall on -EPROBE_DEFER */
+	dr_mode = "host";
+	status = "okay";
+};
+
+&usb_1_qmpphy {
+	/* Matches upstream Glymur CoB fix: 0.936 V PHY, 1.2 V PLL, 0.936 V refgen */
+	vdda-phy-supply = <&vreg_l1h_e0>;
+	vdda-pll-supply = <&vreg_l4h_e0>;
+	refgen-supply = <&vreg_l2f_e0>;
+	mode-switch;
+	orientation-switch;
+	status = "okay";
+};
+
+&usb_1_qmpphy_dp_in {
+	remote-endpoint = <&mdss_dp1_out>;
+};
+
+&mdss_dp1 {
+	status = "okay";
+};
+
+&mdss_dp1_out {
+	data-lanes = <0 1 2 3>;
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+	remote-endpoint = <&usb_1_qmpphy_dp_in>;
+};
+
+/* --- Port 2 (Right side): USB_2 + QMP2 + MDSS_DP2 --- */
+&usb_2 {
+	snps,resume-hs-terminations;
+	/* Host-only DWC3 (CONFIG_USB_DWC3_HOST=y, USB_GADGET=n): omit usb-role-switch so ucsi_glink does not stall on -EPROBE_DEFER */
+	dr_mode = "host";
+	status = "okay";
+};
+
+&usb_2_qmpphy {
+	/* Matches upstream Glymur CoB fix: 0.912 V PHY, 1.2 V PLL, 1.2 V refgen */
+	vdda-phy-supply = <&vreg_l4c_e1>;
+	vdda-pll-supply = <&vreg_l4f_e1>;
+	refgen-supply = <&vreg_l4f_e1>;
+	mode-switch;
+	orientation-switch;
+	status = "okay";
+};
+
+&usb_2_qmpphy_dp_in {
+	remote-endpoint = <&mdss_dp2_out>;
+};
+
+&mdss_dp2 {
+	status = "okay";
+};
+
+&mdss_dp2_out {
+	data-lanes = <0 1 2 3>;
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+	remote-endpoint = <&usb_2_qmpphy_dp_in>;
+};

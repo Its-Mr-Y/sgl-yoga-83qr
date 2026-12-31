@@ -1,0 +1,9 @@
+# Opt-in Space Grade Linux Triple-Display & 0RB1T Orbital Research Workstation profile.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-luks-desktop.yml
+
+local_conf_header:
+  yoga_orbit_workstation: |
+    IMAGE_INSTALL:append = " sgl-orbit-workstation"

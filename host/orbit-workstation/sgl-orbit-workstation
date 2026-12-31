@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""
+Space Grade Linux — 0RB1T & Orbital Research Multi-Monitor Workstation Launcher
+Target: Lenovo Yoga Slim 7x Gen 11 (83QR) running SGL + XFCE + Alpine (/opt/alpine)
+
+Coordinates:
+  - 0RB1T (Its-Mr-Y/0RB1T: persistent Solar System orbital tracking network &
+    9-app space-agency workstation: TRACK, CATLOG, FLIGHT, TRAJECT, SPECTRA,
+    LAUNCH, NETWORK, AGENCY, ARCHIVE)
+  - sgl-space-lab (Its-Mr-Y/sgl-space-lab: orbital mechanics, ADCS, rockets,
+    Unix-socket telemetry bus, and ARM64 C11 flight kernels)
+  - Multi-monitor layout placement via sgl-triple-display (3-screen, 2-screen,
+    or mobile single-OLED with sgl-quadrants 40px top-bar reserve)
+
+Non-destructive by default (`--dry-run` prints the full launch plan).
+Pass `--launch` to start windows/services on an active X11/XFCE session.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+DEFAULT_ORBIT_DIR = Path(os.environ.get("SGL_ORBIT_DIR", HOME / "0RB1T"))
+DEFAULT_SPACELAB_DIR = Path(os.environ.get("SGL_SPACELAB_DIR", HOME / "sgl-space-lab"))
+DEFAULT_ORBIT_PORT = int(os.environ.get("SGL_ORBIT_PORT", "8080"))
+DEFAULT_ORBIT_URL = os.environ.get("SGL_ORBIT_URL", f"http://127.0.0.1:{DEFAULT_ORBIT_PORT}")
+PUBLIC_ORBIT_URL = "https://0rb1t.mr-y.dev"
+
+
+def check_prereqs(orbit_dir: Path = DEFAULT_ORBIT_DIR, spacelab_dir: Path = DEFAULT_SPACELAB_DIR) -> dict[str, Any]:
+    """Read-only probe of local tools, repos, and display environment."""
+    tools = {
+        name: bool(shutil.which(name))
+        for name in ("xrandr", "wmctrl", "xfce4-terminal", "sgl-alpine", "odin", "sqlite3", "chromium", "firefox")
+    }
+    orbit_bin = orbit_dir / "0rb1t"
+    orbit_desk = orbit_dir / "0rb1t-desk"
+    spacelab_cli = spacelab_dir / "space-lab"
+    return {
+        "tools": tools,
+        "repos": {
+            "orbit_dir_exists": orbit_dir.is_dir(),
+            "orbit_server_bin": orbit_bin.is_file(),
+            "orbit_desk_bin": orbit_desk.is_file(),
+            "spacelab_dir_exists": spacelab_dir.is_dir(),
+            "spacelab_cli": spacelab_cli.is_file(),
+        },
+        "display_env": bool(os.environ.get("DISPLAY")),
+        "recommended_orbit_url": DEFAULT_ORBIT_URL if orbit_bin.is_file() else PUBLIC_ORBIT_URL,
+    }
+
+
+def build_workstation_plan(
+    layout: str,
+    orbit_dir: Path = DEFAULT_ORBIT_DIR,
+    spacelab_dir: Path = DEFAULT_SPACELAB_DIR,
+    orbit_port: int = DEFAULT_ORBIT_PORT,
+    use_public_web: bool = False,
+) -> dict[str, Any]:
+    """
+    Generate the exact multi-monitor window & service launch plan for:
+      - 3-screen: Left=Orbital Research/sgl-space-lab | Center=0RB1T Primary | Right=Telemetry & Bridge
+      - 2-screen: Left/Secondary=Research+Telemetry   | Center/Primary=0RB1T
+      - mobile  : Single internal OLED tiled cleanly via sgl-quadrants
+    """
+    orbit_bin = orbit_dir / "0rb1t"
+    orbit_desk = orbit_dir / "0rb1t-desk"
+    spacelab_cli = spacelab_dir / "space-lab"
+    bridge = Path(__file__).resolve().with_name("sgl-0rb1t-bridge.py")
+    triple = Path(__file__).resolve().with_name("sgl-triple-display")
+
+    orbit_url = PUBLIC_ORBIT_URL if use_public_web else f"http://127.0.0.1:{orbit_port}"
+    services: list[dict[str, Any]] = []
+    windows: list[dict[str, Any]] = []
+
+    if (not use_public_web) and orbit_bin.is_file():
+        services.append({
+            "name": "0rb1t-host",
+            "cwd": str(orbit_dir),
+            "cmd": [str(orbit_bin), "serve", str(orbit_dir / "0rb1t.db"), str(orbit_port)],
+            "note": "Persistent local 0RB1T Solar System SQLite host",
+        })
+
+    # Center / Primary pane: 0RB1T Workstation (native SDL3 desk if compiled, else browser client)
+    if orbit_desk.is_file():
+        orbit_cmd = [str(orbit_desk)]
+    elif shutil.which("chromium"):
+        orbit_cmd = ["chromium", f"--app={orbit_url}"]
+    elif shutil.which("firefox"):
+        orbit_cmd = ["firefox", "--new-window", orbit_url]
+    else:
+        orbit_cmd = ["sgl-alpine", "chromium", f"--app={orbit_url}"]
+
+    windows.append({
+        "role": "center",
+        "title": "0RB1T Orbital Tracking Workstation",
+        "cmd": orbit_cmd,
+    })
+
+    # Research / Simulation pane (Left monitor on 3-screen, Secondary on 2-screen)
+    if spacelab_cli.is_file():
+        research_shell = f"cd {spacelab_dir} && ./space-lab dash"
+    else:
+        research_shell = f"cd {HOME} && echo 'Clone Its-Mr-Y/sgl-space-lab into ~/sgl-space-lab for live orbital bus'; exec $SHELL"
+
+    windows.append({
+        "role": "left" if layout == "3-screen" else "secondary",
+        "title": "SGL Orbital Research & Space-Lab Console",
+        "cmd": ["xfce4-terminal", "--title=SGL-ORBIT-RESEARCH", "-e", f"sh -lc \"{research_shell}\""],
+    })
+
+    # Telemetry & Hardware Cockpit pane (Right monitor on 3-screen, split on 2-screen/mobile)
+    bridge_cmd = f"python3 {bridge} --mode tui --orbit-url {orbit_url} --interval 2"
+    windows.append({
+        "role": "right" if layout == "3-screen" else "telemetry",
+        "title": "0RB1T + Yoga 83QR Hardware Telemetry Bridge",
+        "cmd": ["xfce4-terminal", "--title=SGL-ORBIT-TELEMETRY", "-e", f"sh -lc \"{bridge_cmd}\""],
+    })
+
+    display_profile = {
+        "3-screen": "clamshell-3x",
+        "2-screen": "dock-2cable-mst",
+        "mobile": "mobile",
+    }[layout]
+
+    return {
+        "layout": layout,
+        "display_command": ["python3", str(triple), "--profile", display_profile, "--apply"],
+        "orbit_url": orbit_url,
+        "services": services,
+        "windows": windows,
+        "sgl_quadrants_top_reserve_px": 40,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--layout", choices=("3-screen", "2-screen", "mobile"), default="3-screen")
+    ap.add_argument("--orbit-dir", type=Path, default=DEFAULT_ORBIT_DIR)
+    ap.add_argument("--spacelab-dir", type=Path, default=DEFAULT_SPACELAB_DIR)
+    ap.add_argument("--orbit-port", type=int, default=DEFAULT_ORBIT_PORT)
+    ap.add_argument("--public-web", action="store_true", help="Point workstation UI at https://0rb1t.mr-y.dev instead of localhost")
+    ap.add_argument("--check-prereqs", action="store_true")
+    ap.add_argument("--launch", action="store_true", help="Actually spawn processes (default is safe dry-run)")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    if args.check_prereqs:
+        info = check_prereqs(args.orbit_dir, args.spacelab_dir)
+        print(json.dumps(info, indent=2))
+        return 0
+
+    plan = build_workstation_plan(
+        args.layout,
+        orbit_dir=args.orbit_dir,
+        spacelab_dir=args.spacelab_dir,
+        orbit_port=args.orbit_port,
+        use_public_web=args.public_web,
+    )
+
+    if args.launch:
+        if not os.environ.get("DISPLAY"):
+            print("ERROR: DISPLAY is not set; refusing to launch GUI windows without X11.", file=sys.stderr)
+            return 2
+        for svc in plan["services"]:
+            subprocess.Popen(svc["cmd"], cwd=svc["cwd"], start_new_session=True)
+        for win in plan["windows"]:
+            subprocess.Popen(win["cmd"], start_new_session=True)
+        plan["launched"] = True
+    else:
+        plan["launched"] = False
+
+    if args.json:
+        print(json.dumps(plan, indent=2))
+    else:
+        print(f"0RB1T Workstation Plan | layout={plan['layout']} | url={plan['orbit_url']} | launched={plan['launched']}")
+        print(f"  Display step: {' '.join(plan['display_command'])}")
+        for svc in plan["services"]:
+            print(f"  Service [{svc['name']}]: {' '.join(svc['cmd'])}")
+        for win in plan["windows"]:
+            print(f"  Window  [{win['role']:9s}]: {win['title']} -> {' '.join(win['cmd'])}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

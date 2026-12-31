@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=0RB1T Orbital Research Workstation
+Comment=Launch 0RB1T, sgl-space-lab, and triple-display hardware telemetry
+Exec=/usr/local/bin/sgl-orbit-workstation --layout 3-screen --launch
+Icon=applications-science
+Terminal=false
+Categories=Science;Astronomy;Development;

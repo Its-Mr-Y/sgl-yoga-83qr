@@ -1,0 +1,4 @@
+# Opt-in udev hotplug notification rule for external USB-C DisplayPort monitors
+# on the Lenovo Yoga Slim 7x Gen 11 (83QR). Logs DRM hotplug events cleanly
+# without mutating X11 state unexpectedly during fullscreen sessions.
+ACTION=="change", SUBSYSTEM=="drm", ENV{HOTPLUG}=="1", TAG+="systemd", RUN+="/usr/bin/logger -t sgl-triple-display 'DRM hotplug change detected; run sgl-triple-display --profile auto --apply to update layout'"
