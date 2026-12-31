@@ -1,0 +1,303 @@
+#!/bin/bash
+# Monitor SW_CAMERA_LENS_COVER (TLMM 99 gpio-keys) and update status + desktop
+# notification cleanly without polling or duplicate bubble spam.
+
+set -u
+
+DEVICE=${SGL_PRIVACY_EVENT:-}
+STATUS_FILE=${SGL_PRIVACY_STATUS_FILE:-}
+SYSFS_INPUT=${SGL_PRIVACY_SYSFS_INPUT:-/sys/class/input}
+NOTIFY=1
+NOTIFY_INIT=0
+ONCE=0
+STATUS_ONLY=0
+USE_SYSLOG=0
+NOTIF_ID=
+LAST_STATE=
+
+usage() {
+    cat <<'EOF'
+Usage: sgl-privacy-watch [OPTIONS]
+
+Monitor SW_CAMERA_LENS_COVER (EV_SW=5, code=9) and update status/notifications.
+
+Options:
+  --device PATH       Input event device or binary fixture (overrides auto-discovery)
+  --status-file PATH  Status file path (default: $XDG_RUNTIME_DIR/sgl-privacy/camera
+                      or /run/sgl-privacy/camera)
+  --status            Print current SW_CAMERA_LENS_COVER state and exit
+  --once              Update status once (and drain finite stream if provided), then exit
+  --notify-init       Also show a desktop notification for the initial queried state
+  --no-notify         Do not invoke notify-send
+  --syslog            Also log state transitions via logger
+  -h, --help          Show this help
+EOF
+}
+
+log_msg() {
+    printf '%s\n' "$1"
+    if [ "$USE_SYSLOG" -eq 1 ] && command -v logger >/dev/null 2>&1; then
+        logger -t sgl-privacy-watch -- "$1" 2>/dev/null || true
+    fi
+}
+
+default_status_file() {
+    if [ -n "$STATUS_FILE" ]; then
+        return
+    fi
+    if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        STATUS_FILE="$XDG_RUNTIME_DIR/sgl-privacy/camera"
+    elif [ "$(id -u)" -eq 0 ]; then
+        STATUS_FILE="/run/sgl-privacy/camera"
+    else
+        STATUS_FILE="/tmp/sgl-privacy-$(id -u)/camera"
+    fi
+}
+
+find_privacy_device() {
+    local sw_file last ev_dir dev_name fallback=""
+    for sw_file in "$SYSFS_INPUT"/event*/device/capabilities/sw; do
+        [ -r "$sw_file" ] || continue
+        read -r sw_line < "$sw_file" || continue
+        last=${sw_line##* }
+        case "$last" in
+            ''|*[!0-9a-fA-F]*) continue ;;
+        esac
+        # SW_CAMERA_LENS_COVER is bit 9 (0x200) in the least-significant word.
+        if (( (16#$last & 0x200) != 0 )); then
+            ev_dir=${sw_file%/device/capabilities/sw}
+            ev_name=${ev_dir##*/}
+            dev_path="/dev/input/$ev_name"
+            dev_name=""
+            [ -r "$ev_dir/device/name" ] && read -r dev_name < "$ev_dir/device/name" || true
+            if [ "$dev_name" = "gpio-keys" ]; then
+                printf '%s\n' "$dev_path"
+                return 0
+            fi
+            [ -z "$fallback" ] && fallback="$dev_path"
+        fi
+    done
+    if [ -n "$fallback" ]; then
+        printf '%s\n' "$fallback"
+        return 0
+    fi
+    return 1
+}
+
+query_initial_state() {
+    local dev=$1
+    local rc=0 py=
+    [ -c "$dev" ] || return 1
+
+    if command -v evtest >/dev/null 2>&1; then
+        evtest --query "$dev" EV_SW SW_CAMERA_LENS_COVER >/dev/null 2>&1
+        rc=$?
+        if [ "$rc" -eq 10 ]; then
+            printf 'covered\n'
+            return 0
+        elif [ "$rc" -eq 0 ]; then
+            printf 'uncovered\n'
+            return 0
+        fi
+    fi
+
+    for candidate in python3 /opt/alpine/usr/bin/python3; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            py=$candidate
+            break
+        fi
+    done
+    if [ -n "$py" ]; then
+        "$py" - "$dev" <<'PY' 2>/dev/null
+import fcntl, sys
+EVIOCGSW_8 = 0x8008451B
+with open(sys.argv[1], "rb") as f:
+    buf = bytearray(8)
+    fcntl.ioctl(f.fileno(), EVIOCGSW_8, buf)
+    mask = int.from_bytes(buf, "little")
+sys.exit(10 if (mask & (1 << 9)) else 0)
+PY
+        rc=$?
+        if [ "$rc" -eq 10 ]; then
+            printf 'covered\n'
+            return 0
+        elif [ "$rc" -eq 0 ]; then
+            printf 'uncovered\n'
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+write_status() {
+    local state=$1
+    local dir tmp
+    case "$STATUS_FILE" in
+        */*) dir=${STATUS_FILE%/*} ;;
+        *) dir=. ;;
+    esac
+    [ -n "$dir" ] || dir=/
+    mkdir -p "$dir" || return 1
+    case "$dir" in
+        /tmp/*) chmod 0700 "$dir" 2>/dev/null || true ;;
+    esac
+    tmp=$(mktemp "$STATUS_FILE.tmp.XXXXXX") || return 1
+    if printf '%s\n' "$state" > "$tmp" && mv "$tmp" "$STATUS_FILE"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+send_notification() {
+    local state=$1
+    local title body icon new_id
+    local -a notify_args
+    [ "$NOTIFY" -eq 1 ] || return 0
+    command -v notify-send >/dev/null 2>&1 || return 0
+
+    if [ "$state" = "covered" ]; then
+        icon="camera-disabled-symbolic"
+        title="Camera shutter closed"
+        body="Camera lens is covered (privacy on)."
+    else
+        icon="camera-web-symbolic"
+        title="Camera shutter open"
+        body="Camera lens is uncovered (privacy off)."
+    fi
+
+    notify_args=(-a "Camera Privacy" -i "$icon" -t 4000 -p)
+    if [ -n "$NOTIF_ID" ]; then
+        notify_args+=(-r "$NOTIF_ID")
+    fi
+
+    if new_id=$(notify-send "${notify_args[@]}" "$title" "$body" 2>/dev/null); then
+        case "$new_id" in
+            ''|*[!0-9]*) ;;
+            *) NOTIF_ID=$new_id ;;
+        esac
+        return 0
+    fi
+
+    notify-send -a "Camera Privacy" -i "$icon" -t 4000 "$title" "$body" 2>/dev/null || true
+}
+
+apply_state() {
+    local state=$1 notify_flag=${2:-1}
+    [ "$state" = "$LAST_STATE" ] && return 0
+    LAST_STATE=$state
+    write_status "$state" || log_msg "Warning: failed to write $STATUS_FILE"
+    log_msg "Camera privacy: $state (SW_CAMERA_LENS_COVER)"
+    if [ "$notify_flag" -eq 1 ]; then
+        send_notification "$state"
+    fi
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --device)
+            [ "$#" -ge 2 ] || { echo "Missing value for --device" >&2; exit 2; }
+            DEVICE=$2
+            shift 2
+            ;;
+        --status-file)
+            [ "$#" -ge 2 ] || { echo "Missing value for --status-file" >&2; exit 2; }
+            STATUS_FILE=$2
+            shift 2
+            ;;
+        --status)
+            STATUS_ONLY=1
+            shift
+            ;;
+        --once)
+            ONCE=1
+            shift
+            ;;
+        --notify-init)
+            NOTIFY_INIT=1
+            shift
+            ;;
+        --no-notify)
+            NOTIFY=0
+            shift
+            ;;
+        --syslog)
+            USE_SYSLOG=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+default_status_file
+
+if [ -z "$DEVICE" ]; then
+    if ! DEVICE=$(find_privacy_device); then
+        if [ "$STATUS_ONLY" -eq 1 ] && [ -r "$STATUS_FILE" ]; then
+            cat "$STATUS_FILE"
+            exit 0
+        fi
+        echo "No input device advertising SW_CAMERA_LENS_COVER found under $SYSFS_INPUT" >&2
+        exit 1
+    fi
+fi
+
+if [ ! -r "$DEVICE" ]; then
+    echo "Input device not readable: $DEVICE" >&2
+    exit 1
+fi
+
+init_state=$(query_initial_state "$DEVICE" || true)
+
+if [ "$STATUS_ONLY" -eq 1 ]; then
+    if [ -n "$init_state" ]; then
+        printf '%s\n' "$init_state"
+    elif [ -r "$STATUS_FILE" ]; then
+        cat "$STATUS_FILE"
+    else
+        printf 'unknown\n'
+    fi
+    exit 0
+fi
+
+if [ -n "$init_state" ]; then
+    apply_state "$init_state" "$NOTIFY_INIT"
+fi
+
+if [ "$ONCE" -eq 1 ] && [ -c "$DEVICE" ]; then
+    exit 0
+fi
+
+trap 'exit 0' INT TERM
+
+exec 3< "$DEVICE"
+while :; do
+    # 64-bit Linux struct input_event is 24 bytes (12 little-endian uint16 words):
+    #   [0..7]=timestamp, [8]=type (EV_SW=5), [9]=code (SW_CAMERA_LENS_COVER=9),
+    #   [10..11]=value (int32 LE).
+    words=($(dd bs=24 count=1 <&3 2>/dev/null | od -An -tu2 -v))
+    [ "${#words[@]}" -eq 12 ] || break
+
+    ev_type=${words[8]}
+    ev_code=${words[9]}
+    ev_val_lo=${words[10]}
+    ev_val_hi=${words[11]}
+
+    if [ "$ev_type" -eq 5 ] && [ "$ev_code" -eq 9 ]; then
+        if [ "$ev_val_lo" -eq 0 ] && [ "$ev_val_hi" -eq 0 ]; then
+            apply_state "uncovered" 1
+        else
+            apply_state "covered" 1
+        fi
+    fi
+done
+exec 3<&-
