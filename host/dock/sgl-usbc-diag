@@ -1,0 +1,358 @@
+#!/bin/sh
+# Inspect USB-C / UCSI / pmic_glink / DisplayPort / Dock (RTL8152, USB Audio) status.
+set -u
+
+SYS=${SGL_DIAG_SYS:-/sys}
+PROC=${SGL_DIAG_PROC:-/proc}
+DMESG_FILE=${SGL_DIAG_DMESG:-}
+STRICT=0
+
+OK_COUNT=0
+WARN_COUNT=0
+FAIL_COUNT=0
+
+usage() {
+    cat <<'EOF'
+Usage: sgl-usbc-diag [--strict] [--help]
+
+Collect read-only diagnostics for USB-C UCSI, pmic_glink/SOCCP, QMP PHYs,
+smb2370_l_e2, DisplayPort Alt-Mode, dock Ethernet (RTL8152), USB audio, and dmesg.
+
+Options:
+  --strict   Exit 1 if any [FAIL] condition is detected (default exits 0)
+  --help     Show this help message
+
+Environment overrides (primarily for offline testing):
+  SGL_DIAG_SYS    Sysfs root override (default: /sys)
+  SGL_DIAG_PROC   Procfs root override (default: /proc)
+  SGL_DIAG_DMESG  Path to saved dmesg text instead of invoking dmesg
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --strict) STRICT=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+section() {
+    printf '\n=== %s ===\n' "$1"
+}
+
+note_ok() {
+    OK_COUNT=$((OK_COUNT + 1))
+    printf '[OK]   %s\n' "$1"
+}
+
+note_warn() {
+    WARN_COUNT=$((WARN_COUNT + 1))
+    printf '[WARN] %s\n' "$1"
+}
+
+note_fail() {
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    printf '[FAIL] %s\n' "$1"
+}
+
+note_info() {
+    printf '[INFO] %s\n' "$1"
+}
+
+read_str() {
+    if [ -r "$1" ]; then
+        tr '\0' ' ' < "$1" 2>/dev/null | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//'
+    fi
+}
+
+driver_name() {
+    if [ -L "$1/driver" ]; then
+        d=$(readlink "$1/driver" 2>/dev/null || printf '')
+        [ -n "$d" ] && basename "$d" && return 0
+    fi
+    printf '(unbound)'
+}
+
+get_dmesg() {
+    if [ -n "$DMESG_FILE" ]; then
+        if [ -r "$DMESG_FILE" ]; then
+            cat "$DMESG_FILE"
+        fi
+    elif command -v dmesg >/dev/null 2>&1; then
+        dmesg 2>/dev/null || true
+    fi
+}
+
+section "System & Kernel"
+note_info "kernel: $(uname -r -m 2>/dev/null || printf 'unknown')"
+dt_model=$(read_str "$PROC/device-tree/model")
+dt_compat=$(read_str "$PROC/device-tree/compatible")
+[ -n "$dt_model" ] && note_info "dt_model: $dt_model"
+[ -n "$dt_compat" ] && note_info "dt_compatible: $dt_compat"
+
+if [ -r "$PROC/config.gz" ] && command -v gzip >/dev/null 2>&1; then
+    cfg=$(gzip -dc "$PROC/config.gz" 2>/dev/null || true)
+    for sym in \
+        TYPEC_UCSI UCSI_PMIC_GLINK TYPEC_DP_ALTMODE USB_ROLE_SWITCH \
+        USB_RTL8152 SND_USB_AUDIO DRM_MSM DRM_MSM_DP PHY_QCOM_EUSB2_REPEATER
+    do
+        line=$(printf '%s\n' "$cfg" | grep -E "^(# )?CONFIG_${sym}(=| )" | head -n 1 || true)
+        if printf '%s' "$line" | grep -q "=y$"; then
+            note_ok "CONFIG_${sym}=y"
+        else
+            note_warn "CONFIG_${sym}: ${line:-missing}"
+        fi
+    done
+else
+    note_info "$PROC/config.gz unavailable; skipping live Kconfig check"
+fi
+
+section "SOCCP & pmic_glink Transport"
+soccp_found=0
+for rp in "$SYS"/class/remoteproc/remoteproc*; do
+    [ -e "$rp" ] || continue
+    rname=$(read_str "$rp/name")
+    rstate=$(read_str "$rp/state")
+    note_info "$(basename "$rp"): name=${rname:-?} state=${rstate:-?}"
+    case "$rname" in
+        *soccp*)
+            soccp_found=1
+            if [ "$rstate" = "running" ]; then
+                note_ok "SOCCP remoteproc is running"
+            else
+                note_fail "SOCCP remoteproc state is '${rstate:-unknown}'"
+            fi
+            ;;
+    esac
+done
+[ "$soccp_found" = "0" ] && note_warn "No SOCCP remoteproc entry found in $SYS/class/remoteproc"
+
+glink_found=0
+for dev in "$SYS"/bus/platform/devices/*pmic*glink* "$SYS"/bus/auxiliary/devices/*pmic_glink*; do
+    [ -e "$dev" ] || continue
+    glink_found=1
+    dname=$(basename "$dev")
+    drv=$(driver_name "$dev")
+    if [ "$drv" = "(unbound)" ]; then
+        note_warn "pmic_glink device $dname driver=$drv"
+    else
+        note_ok "pmic_glink device $dname driver=$drv"
+    fi
+done
+[ "$glink_found" = "0" ] && note_fail "No pmic_glink platform or auxiliary devices found"
+
+for ps in "$SYS"/class/power_supply/qcom-battmgr-*; do
+    [ -e "$ps" ] || continue
+    pstatus=$(read_str "$ps/status")
+    pcap=$(read_str "$ps/capacity")
+    note_info "battmgr $(basename "$ps"): status=${pstatus:-?} capacity=${pcap:-?}%"
+done
+
+section "USB Type-C Ports & DP Alt-Mode ($SYS/class/typec)"
+port_count=0
+for port in "$SYS"/class/typec/port[0-9]*; do
+    [ -e "$port" ] || continue
+    pname=$(basename "$port")
+    case "$pname" in
+        *-*) continue ;;
+    esac
+    port_count=$((port_count + 1))
+    drole=$(read_str "$port/data_role")
+    prole=$(read_str "$port/power_role")
+    pmode=$(read_str "$port/power_operation_mode")
+    orient=$(read_str "$port/orientation")
+    pdrev=$(read_str "$port/usb_power_delivery_revision")
+    note_ok "$pname: data=${drole:-?} power=${prole:-?} mode=${pmode:-?} orient=${orient:-?} pd=${pdrev:-?}"
+
+    partner="$SYS/class/typec/${pname}-partner"
+    if [ -e "$partner" ]; then
+        p_pd=$(read_str "$partner/supports_usb_power_delivery")
+        p_vid=$(read_str "$partner/identity/id_header")
+        note_info "  partner: pd=${p_pd:-?} id_header=${p_vid:-?}"
+        for alt in "$partner"/${pname}-partner.*; do
+            [ -e "$alt" ] || continue
+            svid=$(read_str "$alt/svid")
+            mode=$(read_str "$alt/mode")
+            active=$(read_str "$alt/active")
+            vdo=$(read_str "$alt/vdo")
+            desc=$(read_str "$alt/description")
+            note_info "  altmode $(basename "$alt"): svid=${svid:-?} mode=${mode:-?} active=${active:-?} vdo=${vdo:-?} ${desc:+desc=$desc}"
+        done
+    else
+        note_info "  partner: none attached"
+    fi
+done
+
+if [ "$port_count" -eq 0 ]; then
+    note_fail "No Type-C ports registered in $SYS/class/typec (UCSI PPM likely failed or not probed)"
+elif [ "$port_count" -lt 3 ]; then
+    note_warn "Expected 3 Type-C ports on Yoga 83QR, found $port_count"
+else
+    note_ok "All $port_count Type-C ports present in $SYS/class/typec"
+fi
+
+section "USB Controllers, PHYs, Repeaters & Role Switches"
+role_count=0
+for rs in "$SYS"/class/usb_role/*; do
+    [ -e "$rs" ] || continue
+    role_count=$((role_count + 1))
+    rval=$(read_str "$rs/role")
+    note_info "usb_role $(basename "$rs"): role=${rval:-?}"
+done
+if [ "$role_count" -eq 0 ]; then
+    note_warn "No usb_role switches in $SYS/class/usb_role (check CONFIG_USB_ROLE_SWITCH)"
+fi
+
+for pdev in \
+    "$SYS"/bus/platform/devices/*a600000* \
+    "$SYS"/bus/platform/devices/*a800000* \
+    "$SYS"/bus/platform/devices/*a000000* \
+    "$SYS"/bus/platform/devices/*fd5000* \
+    "$SYS"/bus/platform/devices/*fde000* \
+    "$SYS"/bus/platform/devices/*88e1000* \
+    "$SYS"/bus/spmi/devices/*
+do
+    [ -e "$pdev" ] || continue
+    bname=$(basename "$pdev")
+    drv=$(driver_name "$pdev")
+    case "$pdev" in
+        */spmi/*)
+            # Only print SPMI devices relevant to SMB2370 / repeaters / Type-C
+            case "$bname:$drv" in
+                *smb2370*|*eusb2*|*repeater*|*-09:*|*-0a:*|*-0b:*|*09-*|*0a-*|*0b-*)
+                    note_info "spmi $bname: driver=$drv"
+                    ;;
+            esac
+            ;;
+        *)
+            note_info "platform $bname: driver=$drv"
+            ;;
+    esac
+done
+
+for udev in "$SYS"/bus/usb/devices/*; do
+    [ -e "$udev/idVendor" ] || continue
+    vid=$(read_str "$udev/idVendor")
+    pid=$(read_str "$udev/idProduct")
+    prod=$(read_str "$udev/product")
+    mfg=$(read_str "$udev/manufacturer")
+    spd=$(read_str "$udev/speed")
+    bcls=$(read_str "$udev/bDeviceClass")
+    # Show root hubs (for bus speeds) and attached USB devices & hubs
+    note_info "usb $(basename "$udev"): ${vid}:${pid} class=${bcls:-?} speed=${spd:-?}M ${mfg:+$mfg }${prod:-}"
+done
+
+if [ -r "$SYS/kernel/debug/devices_deferred" ]; then
+    def=$(grep -E 'usb|phy|ucsi|glink|dp|smb2370' "$SYS/kernel/debug/devices_deferred" 2>/dev/null || true)
+    if [ -n "$def" ]; then
+        note_warn "Deferred probe devices:"
+        printf '%s\n' "$def" | sed 's/^/       /'
+    else
+        note_ok "No USB/PHY/UCSI/DP devices in devices_deferred"
+    fi
+fi
+
+section "DisplayPort & DRM Connectors ($SYS/class/drm)"
+edp_ok=0
+dp_ext_connected=0
+for conn in "$SYS"/class/drm/card*-*; do
+    [ -e "$conn/status" ] || continue
+    cname=$(basename "$conn")
+    cstatus=$(read_str "$conn/status")
+    cenabled=$(read_str "$conn/enabled")
+    cdpms=$(read_str "$conn/dpms")
+    top_modes=$(head -n 3 "$conn/modes" 2>/dev/null | tr '\n' ',' | sed 's/,$//' || true)
+    note_info "$cname: status=${cstatus:-?} enabled=${cenabled:-?} dpms=${cdpms:-?} modes=${top_modes:-none}"
+    case "$cname" in
+        *eDP*)
+            [ "$cstatus" = "connected" ] && edp_ok=1
+            ;;
+        *DP*|*HDMI*)
+            [ "$cstatus" = "connected" ] && dp_ext_connected=$((dp_ext_connected + 1))
+            ;;
+    esac
+done
+if [ "$edp_ok" = "1" ]; then
+    note_ok "Internal eDP connector is connected"
+else
+    note_warn "No connected eDP connector found in $SYS/class/drm"
+fi
+note_info "Connected external DRM outputs: $dp_ext_connected"
+
+section "Dock Ethernet (RTL8152) & USB/DP Audio"
+dock_eth_found=0
+for net in "$SYS"/class/net/*; do
+    [ -e "$net" ] || continue
+    nname=$(basename "$net")
+    [ "$nname" = "lo" ] && continue
+    drv=$(driver_name "$net/device")
+    oper=$(read_str "$net/operstate")
+    car=$(read_str "$net/carrier")
+    spd=$(read_str "$net/speed")
+    mac=$(read_str "$net/address")
+    note_info "net $nname: driver=$drv state=${oper:-?} carrier=${car:-?} speed=${spd:-?} mac=${mac:-?}"
+    case "$drv" in
+        r8152|cdc_ether|cdc_ncm|ax88179_178a)
+            dock_eth_found=1
+            if [ "$oper" = "up" ] || [ "$car" = "1" ]; then
+                note_ok "USB Ethernet $nname ($drv) link up"
+            else
+                note_warn "USB Ethernet $nname ($drv) present, state=${oper:-down}"
+            fi
+            ;;
+    esac
+done
+[ "$dock_eth_found" = "0" ] && note_info "No USB/dock Ethernet interface attached"
+
+sound_found=0
+for card in "$SYS"/class/sound/card*; do
+    [ -e "$card" ] || continue
+    case "$(basename "$card")" in
+        card[0-9]*)
+            sound_found=1
+            cid=$(read_str "$card/id")
+            note_info "sound $(basename "$card"): id=${cid:-?}"
+            ;;
+    esac
+done
+if [ "$sound_found" = "0" ] && [ -r "$PROC/asound/cards" ]; then
+    while IFS= read -r line; do
+        [ -n "$line" ] && note_info "asound: $line"
+    done < "$PROC/asound/cards"
+fi
+
+section "Kernel Log (dmesg: UCSI / pmic_glink / DP / PHY / RTL8152)"
+KLOG=$(get_dmesg)
+if [ -z "$KLOG" ]; then
+    note_warn "dmesg output unavailable (run as root or check permissions)"
+else
+    if printf '%s\n' "$KLOG" | grep -qiE 'PPM init failed|UCSI PPM init timed out'; then
+        note_fail "dmesg reports UCSI PPM init failure"
+    elif printf '%s\n' "$KLOG" | grep -qiE 'UCSI PPM init succeeded'; then
+        note_ok "dmesg reports UCSI PPM init succeeded"
+    fi
+
+    if printf '%s\n' "$KLOG" | grep -qiE 'UCSI (read|write) failed with GLINK status'; then
+        note_warn "dmesg reports UCSI GLINK ack errors"
+    fi
+
+    if printf '%s\n' "$KLOG" | grep -qiE 'phy poweron failed|max v_level reached'; then
+        note_warn "dmesg reports DP/eDP PHY link training failure"
+    fi
+
+    filtered=$(printf '%s\n' "$KLOG" | grep -iE 'ucsi|pmic_glink|pmic-glink|PPM init|typec|qmp|eusb2|smb2370|mdss_dp|msm_dp|edp|r8152|rtl815|usb.*audio|xhci|dwc3|usb4' | tail -n 60 || true)
+    if [ -n "$filtered" ]; then
+        printf '%s\n' "$filtered"
+    else
+        note_info "No matching UCSI/DP/dock lines in dmesg"
+    fi
+fi
+
+section "Summary"
+printf 'OK=%d WARN=%d FAIL=%d\n' "$OK_COUNT" "$WARN_COUNT" "$FAIL_COUNT"
+if [ "$STRICT" = "1" ] && [ "$FAIL_COUNT" -gt 0 ]; then
+    exit 1
+fi
+exit 0

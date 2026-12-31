@@ -1,0 +1,7 @@
+[Unit]
+Description=Reconcile X11/xrandr displays on USB-C / DisplayPort dock hotplug
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sh -c 'sleep 0.3 2>/dev/null || sleep 1'
+ExecStart=/usr/local/bin/sgl-dock-display --udev

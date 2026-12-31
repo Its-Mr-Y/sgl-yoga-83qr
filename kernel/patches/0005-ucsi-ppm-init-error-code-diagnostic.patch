@@ -1,0 +1,22 @@
+Subject: [PATCH 5/5] usb: typec: ucsi: log exact error code when PPM init stops retrying
+
+Log the exact error pointer (%pe) when ucsi_init_work() exhausts retries
+instead of discarding ret, making -EPROBE_DEFER vs -EAGAIN failures
+immediately visible in dmesg on Snapdragon X2 Elite (Glymur/Mahua) bring-up.
+
+---
+ drivers/usb/typec/ucsi/ucsi.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/usb/typec/ucsi/ucsi.c b/drivers/usb/typec/ucsi/ucsi.c
+--- a/drivers/usb/typec/ucsi/ucsi.c
++++ b/drivers/usb/typec/ucsi/ucsi.c
+@@ -2283,7 +2283,7 @@ static void ucsi_init_work(struct work_struct *work)
+ 					   UCSI_ROLE_SWITCH_INTERVAL);
+ 			return;
+ 		}
+-		dev_err(ucsi->dev, "PPM init failed, stop trying\n");
++		dev_err(ucsi->dev, "PPM init failed (%pe), stop trying\n", ERR_PTR(ret));
+ 		return;
+ 	}
+ 

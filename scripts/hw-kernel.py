@@ -15,14 +15,23 @@ HERE = Path(__file__).resolve().parent
 v1 = runpy.run_path(str(HERE / "build-v1"))
 WORK, SRC, check, run = (v1[k] for k in ("WORK", "SRC", "require", "run"))
 RECORD = HERE.parent / "docs/results/v18-build.json"
-ADD = tuple(s for s in (HERE.parent / "kernel/hardware.txt").read_text().split("\n")
-            if s and not s.startswith("#"))
+def _read_symbols(path: Path) -> tuple[str, ...]:
+    return tuple(
+        s.strip() for s in path.read_text().splitlines()
+        if s.strip() and not s.strip().startswith("#")
+    )
+
+
+ADD = tuple(dict.fromkeys((
+    *_read_symbols(HERE.parent / "kernel/hardware.txt"),
+    *_read_symbols(HERE.parent / "kernel/usbc-dock.txt"),
+)))
 # Selected or defaulted by the additions. A silent dependency change must stop the build.
 SELECTED = ("SCSI_COMMON", "BT_HCIUART_SERDEV", "BT_QCA", "QCOM_MDT_LOADER", "QCOM_PDR_HELPERS",
             "ARM_SCMI_CPUFREQ")
 # Loadable modules and hardware this machine lacks or does not need.
-OFF = ("MODULES", "USB_GADGET", "PCI_ENDPOINT", "SCSI_UFSHCD", "ATA",
-       "QCOM_QSEECOM", "EFIVAR_FS", "BLK_DEV_MD")
+OFF = ("MODULES", "USB_GADGET", "USB_DWC3_DUAL_ROLE", "USB_DWC3_GADGET", "USB4",
+       "PCI_ENDPOINT", "SCSI_UFSHCD", "ATA", "QCOM_QSEECOM", "EFIVAR_FS", "BLK_DEV_MD")
 VM = ("SERIAL_AMBA_PL011", "SERIAL_AMBA_PL011_CONSOLE", "VIRTIO_MENU", "VIRTIO_MMIO", "VIRTIO_BLK",
       "PCI_HOST_GENERIC", "USB_PCI", "USB_XHCI_PCI")
 

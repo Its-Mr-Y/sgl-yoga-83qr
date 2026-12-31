@@ -1,0 +1,22 @@
+# SGL Xfce desktop kas overlay adding runtime packages (xrandr, usbutils,
+# alsa-utils, ethtool) needed by host/dock/ helpers; install host/dock/ files
+# manually per host/dock/README.md. The external kernel and DTB overlay remain
+# built outside BitBake via scripts/hw-kernel.py (which reads kernel/usbc-dock.txt);
+# keep meta-sgl-lenovo-glymur/recipes-kernel/linux/files/yoga-83qr-usbc-dock.cfg
+# paired with the external kernel build.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-wifi.yml
+
+target:
+  - sgl-yoga-wifi
+
+local_conf_header:
+  yoga_dock: |
+    # Retain PREFERRED_PROVIDER_virtual/kernel = "linux-dummy" on the rootfs
+    # while adding dock display, USB, audio, and wired Ethernet diagnostics.
+    DISTRO_FEATURES:append = " alsa"
+    IMAGE_INSTALL:append:pn-sgl-yoga-wifi = " xrandr usbutils alsa-utils ethtool"
+    IMAGE_INSTALL:append:pn-sgl-yoga-desktop = " xrandr usbutils alsa-utils ethtool"
+    IMAGE_INSTALL:append:pn-sgl-yoga-luks-desktop = " xrandr usbutils alsa-utils ethtool"
