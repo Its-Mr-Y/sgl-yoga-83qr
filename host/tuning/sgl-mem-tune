@@ -1,0 +1,756 @@
+#!/bin/sh
+# sgl-mem-tune — Configure ZRAM (lz4/zstd), THP, devfreq/bwmon (if exposed),
+# and VM sysctls on SGL Yoga Slim 7x Gen 11 (83QR, 32 GiB LPDDR5X).
+#
+# Installed as: /usr/local/bin/sgl-mem-tune (0755)
+# Profiles:
+#   balanced  ZRAM (zstd default), THP madvise/defer+madvise, balanced VM sysctls
+#   max-bw    ZRAM (lz4 default), THP always/madvise, performance devfreq (if exposed), low-latency VM
+#   revert    Restore pre-tuning VM/THP/devfreq values and tear down ZRAM swap
+#   status    Read-only summary of BWMON DT/driver state, devfreq, ZRAM, THP, and VM knobs
+
+set -u
+
+SYSFS=${SGL_MEM_SYSFS:-/sys}
+PROCFS=${SGL_MEM_PROCFS:-/proc}
+DEVFS=${SGL_MEM_DEV:-/dev}
+STATE_DIR=${SGL_MEM_STATE_DIR:-/var/lib/sgl-mem-tune}
+DRY_RUN=${SGL_MEM_DRY_RUN:-0}
+
+PROFILE=""
+ZRAM_ALGO_OVERRIDE=""
+ZRAM_SIZE_PCT=25
+
+usage() {
+    cat <<'EOF'
+Usage: sgl-mem-tune --profile <balanced|max-bw|revert|status> [options]
+
+Options:
+  --profile <name>      Profile to apply or inspect (balanced, max-bw, revert, status)
+  --zram-algo <algo>    Override ZRAM compression backend (lz4 or zstd)
+  --zram-size-pct <N>   ZRAM disk size as percentage of MemTotal (1..75, default: 25)
+  --dry-run             Print intended changes without writing sysfs/procfs/state
+  -h, --help            Show this help message
+EOF
+}
+
+log() {
+    printf '%s\n' "$*"
+}
+
+warn() {
+    printf 'WARN: %s\n' "$*" >&2
+}
+
+die() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+is_uint() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --profile)
+                [ "$#" -ge 2 ] || die "--profile requires an argument"
+                PROFILE=$2
+                shift 2
+                ;;
+            --profile=*)
+                PROFILE=${1#--profile=}
+                shift
+                ;;
+            --zram-algo)
+                [ "$#" -ge 2 ] || die "--zram-algo requires an argument"
+                case "$2" in
+                    lz4|zstd) ZRAM_ALGO_OVERRIDE=$2 ;;
+                    *) die "Unsupported --zram-algo '$2' (expected lz4 or zstd)" ;;
+                esac
+                shift 2
+                ;;
+            --zram-algo=*)
+                val=${1#--zram-algo=}
+                case "$val" in
+                    lz4|zstd) ZRAM_ALGO_OVERRIDE=$val ;;
+                    *) die "Unsupported --zram-algo '$val' (expected lz4 or zstd)" ;;
+                esac
+                shift
+                ;;
+            --zram-size-pct)
+                [ "$#" -ge 2 ] || die "--zram-size-pct requires an argument"
+                is_uint "$2" || die "Invalid --zram-size-pct '$2'"
+                [ "$2" -ge 1 ] && [ "$2" -le 75 ] || die "--zram-size-pct must be in 1..75"
+                ZRAM_SIZE_PCT=$2
+                shift 2
+                ;;
+            --zram-size-pct=*)
+                val=${1#--zram-size-pct=}
+                is_uint "$val" || die "Invalid --zram-size-pct '$val'"
+                [ "$val" -ge 1 ] && [ "$val" -le 75 ] || die "--zram-size-pct must be in 1..75"
+                ZRAM_SIZE_PCT=$val
+                shift
+                ;;
+            --dry-run)
+                DRY_RUN=1
+                shift
+                ;;
+            balanced|max-bw|revert|status)
+                if [ -z "$PROFILE" ]; then
+                    PROFILE=$1
+                else
+                    die "Unexpected argument '$1'"
+                fi
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                usage >&2
+                die "Unknown argument '$1'"
+                ;;
+        esac
+    done
+
+    case "$PROFILE" in
+        balanced|max-bw|revert|status) ;;
+        '')
+            usage >&2
+            exit 2
+            ;;
+        *)
+            die "Unknown profile '$PROFILE' (expected balanced, max-bw, revert, or status)"
+            ;;
+    esac
+}
+
+require_root_if_live() {
+    if [ "$DRY_RUN" = "1" ]; then
+        return 0
+    fi
+    if [ "$SYSFS" = "/sys" ] && [ "$PROCFS" = "/proc" ]; then
+        if [ "$(id -u)" != "0" ]; then
+            die "Root privileges required for --profile $PROFILE (use --dry-run to preview)"
+        fi
+    fi
+}
+
+read_one_line() {
+    if [ -r "$1" ]; then
+        head -n 1 "$1" 2>/dev/null | tr -d '\r\n'
+    fi
+}
+
+# Extract the currently selected bracketed token from sysfs files like:
+#   "always [madvise] never" -> "madvise"
+read_bracketed() {
+    _rb_raw=$(read_one_line "$1")
+    case "$_rb_raw" in
+        *'['*']'*)
+            _rb_tmp=${_rb_raw#*\[}
+            printf '%s' "${_rb_tmp%%\]*}"
+            ;;
+        *)
+            printf '%s' "$_rb_raw"
+            ;;
+    esac
+}
+
+write_sysfile() {
+    _ws_path=$1
+    _ws_val=$2
+    if [ ! -e "$_ws_path" ]; then
+        warn "Skipping missing knob $_ws_path"
+        return 1
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        log "[dry-run] $_ws_path <- $_ws_val"
+        return 0
+    fi
+    printf '%s\n' "$_ws_val" > "$_ws_path" 2>/dev/null || {
+        warn "Failed writing '$_ws_val' to $_ws_path"
+        return 1
+    }
+    return 0
+}
+
+state_file() {
+    printf '%s/saved.env' "$STATE_DIR"
+}
+
+profile_file() {
+    printf '%s/active_profile' "$STATE_DIR"
+}
+
+sanitize_key() {
+    printf '%s' "$1" | tr './-' '___'
+}
+
+save_original_kv() {
+    _sok_key=$1
+    _sok_val=$2
+    [ "$DRY_RUN" = "1" ] && return 0
+    mkdir -p "$STATE_DIR" || return 1
+    _sok_sf=$(state_file)
+    if [ -f "$_sok_sf" ] && grep -q "^${_sok_key}=" "$_sok_sf" 2>/dev/null; then
+        return 0
+    fi
+    printf '%s=%s\n' "$_sok_key" "$_sok_val" >> "$_sok_sf"
+}
+
+get_saved_kv() {
+    _gsk_key=$1
+    _gsk_sf=$(state_file)
+    [ -f "$_gsk_sf" ] || return 1
+    _gsk_line=$(grep "^${_gsk_key}=" "$_gsk_sf" 2>/dev/null | head -n 1)
+    [ -n "$_gsk_line" ] || return 1
+    printf '%s' "${_gsk_line#*=}"
+}
+
+mem_total_kb() {
+    if [ -r "$PROCFS/meminfo" ]; then
+        awk '/^MemTotal:/ { print $2; exit }' "$PROCFS/meminfo" 2>/dev/null
+    fi
+}
+
+is_devfreq_mem_domain() {
+    name=$1
+    case "$name" in
+        *bwmon*|*ddr*|*llcc*|*dram*|*mem*|*noc*|*ebi*|*icc*|*bimc*|*bus*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+list_has_word() {
+    haystack=$1
+    needle=$2
+    for w in $haystack; do
+        w_clean=$(printf '%s' "$w" | tr -d '[]')
+        if [ "$w_clean" = "$needle" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+configure_sysctl_vm() {
+    prof=$1
+    if [ "$prof" = "balanced" ]; then
+        pairs="
+vm/swappiness=100
+vm/page-cluster=0
+vm/watermark_boost_factor=0
+vm/watermark_scale_factor=125
+vm/dirty_background_ratio=5
+vm/dirty_ratio=15
+vm/vfs_cache_pressure=50
+vm/min_free_kbytes=131072
+vm/compaction_proactiveness=20
+"
+    else
+        pairs="
+vm/swappiness=60
+vm/page-cluster=0
+vm/watermark_boost_factor=0
+vm/watermark_scale_factor=200
+vm/dirty_background_ratio=5
+vm/dirty_ratio=15
+vm/vfs_cache_pressure=50
+vm/min_free_kbytes=262144
+vm/compaction_proactiveness=30
+"
+    fi
+
+    _cs_rc=0
+    for kv in $pairs; do
+        rel=${kv%%=*}
+        val=${kv#*=}
+        p="$PROCFS/sys/$rel"
+        if [ ! -e "$p" ]; then
+            warn "Skipping missing sysctl $rel"
+            continue
+        fi
+        cur=$(read_one_line "$p")
+        if [ -n "$cur" ]; then
+            save_original_kv "SYSCTL_$(sanitize_key "$rel")" "$cur" || _cs_rc=1
+        fi
+        if write_sysfile "$p" "$val"; then
+            log "sysctl $(printf '%s' "$rel" | tr '/' '.'): $cur -> $val"
+        else
+            _cs_rc=1
+        fi
+    done
+    return "$_cs_rc"
+}
+
+configure_thp() {
+    prof=$1
+    thp_dir="$SYSFS/kernel/mm/transparent_hugepage"
+    if [ ! -d "$thp_dir" ]; then
+        warn "Transparent Huge Pages sysfs ($thp_dir) not exposed; skipping"
+        return 0
+    fi
+
+    if [ "$prof" = "balanced" ]; then
+        want_enabled=madvise
+        want_defrag=defer+madvise
+        want_shmem=advise
+    else
+        want_enabled=always
+        want_defrag=madvise
+        want_shmem=within_size
+    fi
+
+    _ct_rc=0
+    if [ -e "$thp_dir/enabled" ]; then
+        cur=$(read_bracketed "$thp_dir/enabled")
+        avail=$(read_one_line "$thp_dir/enabled")
+        [ -n "$cur" ] && { save_original_kv "THP_enabled" "$cur" || _ct_rc=1; }
+        if list_has_word "$avail" "$want_enabled"; then
+            if write_sysfile "$thp_dir/enabled" "$want_enabled"; then
+                log "THP enabled: $cur -> $want_enabled"
+            else
+                _ct_rc=1
+            fi
+        else
+            warn "THP enabled mode '$want_enabled' unavailable in '$avail'"
+        fi
+    fi
+
+    if [ -e "$thp_dir/defrag" ]; then
+        cur=$(read_bracketed "$thp_dir/defrag")
+        avail=$(read_one_line "$thp_dir/defrag")
+        [ -n "$cur" ] && { save_original_kv "THP_defrag" "$cur" || _ct_rc=1; }
+        if list_has_word "$avail" "$want_defrag"; then
+            if write_sysfile "$thp_dir/defrag" "$want_defrag"; then
+                log "THP defrag: $cur -> $want_defrag"
+            else
+                _ct_rc=1
+            fi
+        elif [ "$want_defrag" = "defer+madvise" ] && list_has_word "$avail" "madvise"; then
+            if write_sysfile "$thp_dir/defrag" "madvise"; then
+                log "THP defrag: $cur -> madvise"
+            else
+                _ct_rc=1
+            fi
+        else
+            warn "THP defrag mode '$want_defrag' unavailable in '$avail'"
+        fi
+    fi
+
+    if [ -e "$thp_dir/shmem_enabled" ]; then
+        cur=$(read_bracketed "$thp_dir/shmem_enabled")
+        avail=$(read_one_line "$thp_dir/shmem_enabled")
+        [ -n "$cur" ] && { save_original_kv "THP_shmem_enabled" "$cur" || _ct_rc=1; }
+        if list_has_word "$avail" "$want_shmem"; then
+            if write_sysfile "$thp_dir/shmem_enabled" "$want_shmem"; then
+                log "THP shmem_enabled: $cur -> $want_shmem"
+            else
+                _ct_rc=1
+            fi
+        fi
+    fi
+    return "$_ct_rc"
+}
+
+configure_devfreq() {
+    prof=$1
+    df_root="$SYSFS/class/devfreq"
+    if [ "$prof" = "balanced" ]; then
+        target_gov=simple_ondemand
+    else
+        target_gov=performance
+    fi
+
+    _cd_rc=0
+    found=0
+    if [ -d "$df_root" ]; then
+        for d in "$df_root"/*; do
+            [ -d "$d" ] || continue
+            name=${d##*/}
+            is_devfreq_mem_domain "$name" || continue
+            found=1
+            gov_file="$d/governor"
+            avail_file="$d/available_governors"
+            [ -e "$gov_file" ] || continue
+            cur_gov=$(read_one_line "$gov_file")
+            [ -n "$cur_gov" ] && { save_original_kv "DEVFREQ_$(sanitize_key "$name")" "$cur_gov" || _cd_rc=1; }
+            if [ -r "$avail_file" ]; then
+                avail=$(read_one_line "$avail_file")
+                if ! list_has_word "$avail" "$target_gov"; then
+                    warn "devfreq/$name lacks '$target_gov' (available: $avail); keeping $cur_gov"
+                    continue
+                fi
+            fi
+            if write_sysfile "$gov_file" "$target_gov"; then
+                log "devfreq/$name governor: $cur_gov -> $target_gov"
+            else
+                _cd_rc=1
+            fi
+        done
+    fi
+
+    if [ "$found" -eq 0 ]; then
+        log "devfreq: no memory/bwmon devfreq nodes exposed (upstream qcom icc-bwmon votes directly via RPMh OPP table)"
+    fi
+    return "$_cd_rc"
+}
+
+pick_zram_algo() {
+    avail=$1
+    preferred=$2
+    if [ -n "$ZRAM_ALGO_OVERRIDE" ]; then
+        if list_has_word "$avail" "$ZRAM_ALGO_OVERRIDE"; then
+            printf '%s' "$ZRAM_ALGO_OVERRIDE"
+            return 0
+        fi
+        warn "Requested ZRAM algorithm '$ZRAM_ALGO_OVERRIDE' unavailable in '$avail'"
+    fi
+    if list_has_word "$avail" "$preferred"; then
+        printf '%s' "$preferred"
+        return 0
+    fi
+    for fallback in lz4 zstd lzo-rle lzo; do
+        if list_has_word "$avail" "$fallback"; then
+            printf '%s' "$fallback"
+            return 0
+        fi
+    done
+    return 1
+}
+
+zram_swap_active() {
+    dev=$1
+    [ -r "$PROCFS/swaps" ] || return 1
+    grep -q "^${dev}[[:space:]]" "$PROCFS/swaps" 2>/dev/null
+}
+
+configure_zram() {
+    prof=$1
+    zsys="$SYSFS/block/zram0"
+    zdev="$DEVFS/zram0"
+
+    if [ ! -d "$zsys" ] && [ -w "$SYSFS/class/zram-control/hot_add" ] && [ "$DRY_RUN" != "1" ]; then
+        cat "$SYSFS/class/zram-control/hot_add" >/dev/null 2>&1 || true
+    fi
+
+    if [ ! -d "$zsys" ]; then
+        warn "ZRAM sysfs ($zsys) not exposed; ensure CONFIG_ZRAM=y"
+        return 0
+    fi
+
+    if [ "$prof" = "balanced" ]; then
+        preferred=zstd
+    else
+        preferred=lz4
+    fi
+
+    avail_algos=$(read_one_line "$zsys/comp_algorithm")
+    chosen_algo=$(pick_zram_algo "$avail_algos" "$preferred") || {
+        warn "No usable ZRAM compression algorithm found in '$avail_algos'"
+        return 1
+    }
+
+    total_kb=$(mem_total_kb)
+    is_uint "$total_kb" || total_kb=33554432
+    # Page-align disksize to 4 KiB
+    size_bytes=$(( (( (total_kb * ZRAM_SIZE_PCT / 100) * 1024 ) / 4096) * 4096 ))
+    [ "$size_bytes" -gt 0 ] || size_bytes=$((256 * 1024 * 1024))
+
+    cur_algo=$(read_bracketed "$zsys/comp_algorithm")
+    cur_size=$(read_one_line "$zsys/disksize")
+    save_original_kv "ZRAM_configured" "1" || return 1
+
+    if [ "$cur_algo" = "$chosen_algo" ] && [ "$cur_size" = "$size_bytes" ] && zram_swap_active "$zdev"; then
+        log "zram0: already active ($chosen_algo, ${size_bytes} bytes)"
+        return 0
+    fi
+
+    if [ "$DRY_RUN" = "1" ]; then
+        log "[dry-run] zram0 <- algo=$chosen_algo disksize=${size_bytes}B (${ZRAM_SIZE_PCT}% of ${total_kb} KiB) swapon -p 100"
+        return 0
+    fi
+
+    if zram_swap_active "$zdev"; then
+        if command -v swapoff >/dev/null 2>&1; then
+            swapoff "$zdev" || {
+                warn "swapoff $zdev failed; cannot reconfigure active zram0"
+                return 1
+            }
+        else
+            warn "swapoff not found; cannot reconfigure active zram0"
+            return 1
+        fi
+    fi
+
+    write_sysfile "$zsys/reset" "1" || return 1
+    write_sysfile "$zsys/comp_algorithm" "$chosen_algo" || return 1
+    write_sysfile "$zsys/disksize" "$size_bytes" || return 1
+
+    if command -v mkswap >/dev/null 2>&1 && command -v swapon >/dev/null 2>&1; then
+        if [ -b "$zdev" ]; then
+            if ! mkswap "$zdev" >/dev/null 2>&1; then
+                warn "Failed to format swap on $zdev"
+                return 1
+            fi
+            if swapon -p 100 "$zdev" 2>/dev/null; then
+                log "zram0: active ($chosen_algo, ${size_bytes} bytes, pri=100)"
+            elif swapon "$zdev"; then
+                log "zram0: active ($chosen_algo, ${size_bytes} bytes, default priority)"
+            else
+                warn "Failed to enable swap on $zdev"
+                return 1
+            fi
+        else
+            warn "Block device $zdev missing; configured sysfs only ($chosen_algo, ${size_bytes} bytes)"
+        fi
+    else
+        warn "mkswap/swapon not found; configured $zsys ($chosen_algo, ${size_bytes} bytes)"
+    fi
+}
+
+apply_profile() {
+    prof=$1
+    require_root_if_live
+    log "Applying sgl-mem-tune profile: $prof"
+    _ap_rc=0
+    configure_zram "$prof" || _ap_rc=1
+    configure_thp "$prof" || _ap_rc=1
+    configure_devfreq "$prof" || _ap_rc=1
+    configure_sysctl_vm "$prof" || _ap_rc=1
+    if [ "$DRY_RUN" != "1" ] && [ "$_ap_rc" -eq 0 ]; then
+        mkdir -p "$STATE_DIR" || return 1
+        printf '%s\n' "$prof" > "$(profile_file)" || return 1
+    fi
+    if [ "$_ap_rc" -ne 0 ]; then
+        warn "Profile '$prof' encountered errors; active_profile not marked complete"
+        return 1
+    fi
+    return 0
+}
+
+revert_profile() {
+    require_root_if_live
+    sf=$(state_file)
+    if [ ! -f "$sf" ]; then
+        log "No saved state at $sf; nothing to revert"
+        return 0
+    fi
+
+    log "Reverting sgl-mem-tune changes from $sf"
+    _rp_rc=0
+    while IFS='=' read -r key val; do
+        case "$key" in
+            SYSCTL_*)
+                # Restore saved sysctl keys by matching known paths
+                for rel in \
+                    vm/swappiness vm/page-cluster vm/watermark_boost_factor \
+                    vm/watermark_scale_factor vm/dirty_background_ratio vm/dirty_ratio \
+                    vm/vfs_cache_pressure vm/min_free_kbytes vm/compaction_proactiveness
+                do
+                    if [ "SYSCTL_$(sanitize_key "$rel")" = "$key" ] && [ -e "$PROCFS/sys/$rel" ] && [ -n "$val" ]; then
+                        if write_sysfile "$PROCFS/sys/$rel" "$val"; then
+                            log "reverted $rel -> $val"
+                        else
+                            _rp_rc=1
+                        fi
+                    fi
+                done
+                ;;
+            THP_enabled|THP_defrag|THP_shmem_enabled)
+                sub=${key#THP_}
+                p="$SYSFS/kernel/mm/transparent_hugepage/$sub"
+                if [ -e "$p" ] && [ -n "$val" ]; then
+                    if write_sysfile "$p" "$val"; then
+                        log "reverted THP $sub -> $val"
+                    else
+                        _rp_rc=1
+                    fi
+                fi
+                ;;
+            DEVFREQ_*)
+                if [ -d "$SYSFS/class/devfreq" ] && [ -n "$val" ]; then
+                    for d in "$SYSFS/class/devfreq"/*; do
+                        [ -d "$d" ] || continue
+                        name=${d##*/}
+                        if [ "DEVFREQ_$(sanitize_key "$name")" = "$key" ] && [ -e "$d/governor" ]; then
+                            if write_sysfile "$d/governor" "$val"; then
+                                log "reverted devfreq/$name -> $val"
+                            else
+                                _rp_rc=1
+                            fi
+                        fi
+                    done
+                fi
+                ;;
+            ZRAM_configured)
+                zsys="$SYSFS/block/zram0"
+                zdev="$DEVFS/zram0"
+                if [ "$DRY_RUN" = "1" ]; then
+                    log "[dry-run] swapoff $zdev && reset $zsys"
+                elif [ -d "$zsys" ]; then
+                    _z_ok=1
+                    if zram_swap_active "$zdev"; then
+                        if command -v swapoff >/dev/null 2>&1; then
+                            swapoff "$zdev" || {
+                                warn "swapoff $zdev failed"
+                                _rp_rc=1
+                                _z_ok=0
+                            }
+                        else
+                            warn "swapoff not found; cannot deactivate $zdev"
+                            _rp_rc=1
+                            _z_ok=0
+                        fi
+                    fi
+                    if [ "$_z_ok" -eq 1 ]; then
+                        if write_sysfile "$zsys/reset" "1"; then
+                            log "reverted zram0 (reset)"
+                        else
+                            _rp_rc=1
+                        fi
+                    fi
+                fi
+                ;;
+        esac
+    done < "$sf"
+
+    if [ "$DRY_RUN" != "1" ]; then
+        if [ "$_rp_rc" -eq 0 ]; then
+            rm -f "$sf" "$(profile_file)"
+        else
+            warn "Revert incomplete; preserving $sf so you can retry --profile revert"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+show_status() {
+    active="unconfigured"
+    if [ -r "$(profile_file)" ]; then
+        active=$(read_one_line "$(profile_file)")
+    fi
+    total_kb=$(mem_total_kb)
+    dt_compat="(unavailable)"
+    if [ -r "$SYSFS/firmware/devicetree/base/compatible" ]; then
+        dt_compat=$(tr '\0' ',' < "$SYSFS/firmware/devicetree/base/compatible" | sed 's/,$//')
+    fi
+
+    log "=== sgl-mem-tune status ==="
+    log "profile:          $active"
+    log "kernel:           $(uname -r 2>/dev/null || printf unknown) ($(uname -m 2>/dev/null || printf unknown))"
+    log "dt_compatible:    $dt_compat"
+    log "mem_total_kb:     ${total_kb:-unknown}"
+
+    log ""
+    log "[BWMON / Interconnect]"
+    for addr in 100c400 100d400 100e400; do
+        dt_node="$SYSFS/firmware/devicetree/base/soc@0/pmu@$addr"
+        if [ -d "$dt_node" ]; then
+            st="present"
+            [ -r "$dt_node/status" ] && st=$(tr -d '\0' < "$dt_node/status")
+            log "  dt pmu@$addr:  $st"
+        else
+            log "  dt pmu@$addr:  absent"
+        fi
+    done
+
+    drv_dir="$SYSFS/bus/platform/drivers/qcom-bwmon"
+    if [ -d "$drv_dir" ]; then
+        bound=""
+        for devlink in "$drv_dir"/*bwmon* "$drv_dir"/*pmu*; do
+            [ -e "$devlink" ] || continue
+            bound="$bound ${devlink##*/}"
+        done
+        if [ -n "$bound" ]; then
+            log "  qcom-bwmon drv: bound (${bound# })"
+        else
+            log "  qcom-bwmon drv: loaded, no bound devices"
+        fi
+    else
+        log "  qcom-bwmon drv: not loaded / CONFIG_QCOM_ICC_BWMON disabled"
+    fi
+
+    df_found=0
+    if [ -d "$SYSFS/class/devfreq" ]; then
+        for d in "$SYSFS/class/devfreq"/*; do
+            [ -d "$d" ] || continue
+            df_found=1
+            name=${d##*/}
+            gov=$(read_one_line "$d/governor")
+            freq=$(read_one_line "$d/cur_freq")
+            log "  devfreq/$name: gov=${gov:-?} cur_freq=${freq:-?}"
+        done
+    fi
+    [ "$df_found" -eq 0 ] && log "  devfreq:        none exposed"
+
+    log ""
+    log "[ZRAM]"
+    if [ -d "$SYSFS/block/zram0" ]; then
+        z_size=$(read_one_line "$SYSFS/block/zram0/disksize")
+        z_algo=$(read_bracketed "$SYSFS/block/zram0/comp_algorithm")
+        z_avail=$(read_one_line "$SYSFS/block/zram0/comp_algorithm")
+        z_active="no"
+        zram_swap_active "$DEVFS/zram0" && z_active="yes"
+        log "  zram0 active:   $z_active"
+        log "  disksize:       ${z_size:-0} bytes"
+        log "  algorithm:      ${z_algo:-unknown} (available: ${z_avail:-none})"
+        if [ -r "$SYSFS/block/zram0/mm_stat" ]; then
+            log "  mm_stat:        $(read_one_line "$SYSFS/block/zram0/mm_stat")"
+        fi
+    else
+        log "  zram0:          not present"
+    fi
+
+    log ""
+    log "[THP & MGLRU]"
+    thp_dir="$SYSFS/kernel/mm/transparent_hugepage"
+    if [ -d "$thp_dir" ]; then
+        log "  thp.enabled:    $(read_one_line "$thp_dir/enabled")"
+        log "  thp.defrag:     $(read_one_line "$thp_dir/defrag")"
+        [ -r "$thp_dir/shmem_enabled" ] && log "  thp.shmem:      $(read_one_line "$thp_dir/shmem_enabled")"
+    else
+        log "  thp:            not exposed"
+    fi
+    if [ -r "$SYSFS/kernel/mm/lru_gen/enabled" ]; then
+        log "  lru_gen:        $(read_one_line "$SYSFS/kernel/mm/lru_gen/enabled")"
+    fi
+
+    log ""
+    log "[VM Sysctls]"
+    for rel in \
+        vm/swappiness vm/page-cluster vm/watermark_boost_factor \
+        vm/watermark_scale_factor vm/dirty_background_ratio vm/dirty_ratio \
+        vm/vfs_cache_pressure vm/min_free_kbytes vm/compaction_proactiveness
+    do
+        key=$(printf '%s' "$rel" | tr '/' '.')
+        if [ -r "$PROCFS/sys/$rel" ]; then
+            log "  $key = $(read_one_line "$PROCFS/sys/$rel")"
+        else
+            log "  $key = (unavailable)"
+        fi
+    done
+}
+
+main() {
+    parse_args "$@"
+    case "$PROFILE" in
+        balanced|max-bw) apply_profile "$PROFILE" ;;
+        revert) revert_profile ;;
+        status) show_status ;;
+    esac
+}
+
+main "$@"
