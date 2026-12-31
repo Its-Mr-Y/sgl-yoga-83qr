@@ -38,7 +38,8 @@
 /* --- Port 0 (Left, display-adjacent): USB_0 + QMP0 + MDSS_DP0 --- */
 &usb_0 {
 	snps,resume-hs-terminations;
-	usb-role-switch;
+	/* Host-only DWC3 (CONFIG_USB_DWC3_HOST=y, USB_GADGET=n): omit usb-role-switch so ucsi_glink does not stall on -EPROBE_DEFER */
+	dr_mode = "host";
 	status = "okay";
 };
 
@@ -69,7 +70,8 @@
 /* --- Port 1 (Left, user-adjacent): USB_1 + QMP1 + MDSS_DP1 --- */
 &usb_1 {
 	snps,resume-hs-terminations;
-	usb-role-switch;
+	/* Host-only DWC3 (CONFIG_USB_DWC3_HOST=y, USB_GADGET=n): omit usb-role-switch so ucsi_glink does not stall on -EPROBE_DEFER */
+	dr_mode = "host";
 	status = "okay";
 };
 
@@ -100,7 +102,8 @@
 /* --- Port 2 (Right side): USB_2 + QMP2 + MDSS_DP2 --- */
 &usb_2 {
 	snps,resume-hs-terminations;
-	usb-role-switch;
+	/* Host-only DWC3 (CONFIG_USB_DWC3_HOST=y, USB_GADGET=n): omit usb-role-switch so ucsi_glink does not stall on -EPROBE_DEFER */
+	dr_mode = "host";
 	status = "okay";
 };
 
