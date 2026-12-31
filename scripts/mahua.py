@@ -16,7 +16,7 @@ def check(ok, why):
         raise ValueError(why)
 
 
-def adapt(text):
+def adapt(text, host_only_usb=False):
     removals = "".join(f"/delete-node/ &{label};\n" for label in OMIT)
     edits = [
         ('#include "glymur.dtsi"', '#include "mahua.dtsi"'),
@@ -28,6 +28,15 @@ def adapt(text):
     for old, new in edits:
         check(text.count(old) == 1, f"Unexpected Yoga DTS around {old.strip()}")
         text = text.replace(old, new)
+    if host_only_usb:
+        # Host-only DWC3 (CONFIG_USB_DWC3_HOST=y, CONFIG_USB_GADGET=n) does not
+        # register a usb_role_switch; deleting usb-role-switch on usb_0..2 lets
+        # ucsi_glink complete PPM init cleanly instead of timing out on -EPROBE_DEFER.
+        text += (
+            "\n&usb_0 { /delete-property/ usb-role-switch; dr_mode = \"host\"; };\n"
+            "&usb_1 { /delete-property/ usb-role-switch; dr_mode = \"host\"; };\n"
+            "&usb_2 { /delete-property/ usb-role-switch; dr_mode = \"host\"; };\n"
+        )
     return text
 
 
