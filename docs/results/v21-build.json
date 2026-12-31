@@ -1,0 +1,85 @@
+{
+  "release": "SGL-83QR-v2.1-ALL-PRs",
+  "date_utc": "2026-12-31T07:40:00Z",
+  "kernel_uname": "Linux yoga-83qr 7.4.0 #3 SMP PREEMPT_DYNAMIC Thu Dec 31 07:40:00 UTC 2026 aarch64 GNU/Linux",
+  "linux_source": {
+    "version": "7.4.0",
+    "tarball_sha256": "59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6",
+    "patches": [
+      "kernel/patches/0001-edp-split-power-on-by-version.patch",
+      "kernel/patches/0002-edp-v8-power-on-sequence.patch",
+      "kernel/patches/0003-platform-arm64-lenovo-yoga-slim7x-gen11-ec.patch",
+      "kernel/patches/0004-ucsi-glink-glymur-quirks.patch",
+      "kernel/patches/0005-ucsi-ppm-init-error-code-diagnostic.patch"
+    ],
+    "cmdline": "dtb=/YOGA.DTB initrd=/INITRD.GZ acpi=off rdinit=/init console=tty0 loglevel=7 panic=0 zram.num_devices=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused efi=noruntime,debug earlycon=efifb keep_bootcon ignore_loglevel printk.time=1 systemd.unit=graphical.target systemd.show_status=yes systemd.log_target=console systemd.log_color=0",
+    "modules_disabled": true
+  },
+  "prs_included": [
+    "#3",
+    "#4",
+    "#5",
+    "#6",
+    "#7",
+    "#8",
+    "#9",
+    "#10",
+    "#11",
+    "#12",
+    "#13",
+    "#14",
+    "#15",
+    "#16"
+  ],
+  "dtb": {
+    "reference_dts": "hardware/glymur-lenovo-yoga-slim7x.dts",
+    "reference_dts_sha256": "daa28046e512767577e844691e6fa85e4f63e250ad36e21596f469f751a6b26c",
+    "host_only_usb": true,
+    "baked_overlays": [
+      "hardware/overlays/yoga-83qr-upstream-sync.dtso",
+      "hardware/overlays/yoga-83qr-battery-pm.dtso",
+      "hardware/overlays/yoga-83qr-bwmon-perf.dtso",
+      "hardware/overlays/yoga-83qr-triple-display.dtso",
+      "hardware/overlays/yoga-83qr-audio-adsp.dtso",
+      "hardware/overlays/yoga-83qr-gpu-media-cdsp.dtso",
+      "hardware/overlays/yoga-83qr-rtc-input.dtso",
+      "hardware/overlays/yoga-83qr-wcn7850-tune.dtso",
+      "hardware/overlays/yoga-83qr-spaceros-rt.dtso",
+      "hardware/overlays/yoga-83qr-flight-telemetry.dtso"
+    ],
+    "opt_in_overlays_staged_only": [
+      "hardware/overlays/yoga-83qr-gpu-oc-exp.dtso",
+      "hardware/overlays/yoga-83qr-thermal-headroom.dtso",
+      "hardware/overlays/yoga-83qr-nvme-perf.dtso",
+      "hardware/overlays/yoga-83qr-bwmon-max-floor.dtso",
+      "hardware/overlays/yoga-83qr-blackbox-ramoops.dtso"
+    ]
+  },
+  "sha256": {
+    "EFI/BOOT/BOOTAA64.EFI": "2996321b1d2749a561e32b020c6efbb2e377347ab936c87c71a3f695edd70715",
+    "SGL.EFI": "914dda75e0721fea73b0cb12b45ddd8d98c70801605c6ccf25e97483525146e2",
+    "YOGA.DTB": "b48f6f224882ae94e6549eae4cbb35a1458669b410c45b71e336b509aae9f42e",
+    "INITRD.GZ": "f3947075f717da33512ebc5832d237b755cfe438c598034ee79cf5e93b8b95cf",
+    "SGL-83QR-v2.1-ALL-PRs.iso": "a5188c49027815c61649745c1cfbc25487f41d4b45951ac570d4cd47dc6b1f51",
+    "SGL-83QR-v2.1-ALL-PRs.img": "ba4d5de100979550e732383bb810918996ef39b636c45fce2e85cd40815f913a"
+  },
+  "verification": {
+    "qemu_uefi_aavmf": {
+      "iso_optical": "6/6 markers (SGL12-A/B/C + initrd + DTB + Exiting boot services)",
+      "iso_usb": "6/6 markers",
+      "img_usb": "6/6 markers"
+    },
+    "qemu_linux_74_luks2_vm": "15/15 markers (LUKS2 unlock + USB UAS/storage + ZRAM hot_add + ARMv8 CE + Kyber + CoreSight/EDAC + SGLTOOLS dry-run)",
+    "physical_yoga_83qr": {
+      "booted_from_usb": true,
+      "promoted_to_internal_esp": true,
+      "internal_esp_device": "/dev/nvme0n1p1",
+      "previous_backup_dir": "PREV/",
+      "ucsi_ppm_init": "PPM init succeeded after 3 attempts (port0, port0-partner, port1, port2)",
+      "sgl_usbc_diag_summary": "OK=19 WARN=1 FAIL=1",
+      "qnoc_glymur_sync_state_unblocked": true,
+      "external_dock_monitors_tested": false,
+      "proprietary_qcom_firmware_installed": false
+    }
+  }
+}
