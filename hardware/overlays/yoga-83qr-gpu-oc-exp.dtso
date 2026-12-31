@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * EXPERIMENTAL opt-in DT overlay for Lenovo Yoga Slim 7x Gen 11 (83QR / Mahua):
+ * Adreno X2-85 (44060000) GPU/GMU compatible + speedbin OPP unlock.
+ *
+ * Unlocks Qualcomm's existing TURBO_L3/L4/L5 OPPs (1550 / 1700 / 1850 MHz)
+ * already defined in upstream glymur.dtsi &gpu_opp_table by widening
+ * opp-supported-hw to <0xf>. Preserves Qualcomm's exact RPMH corner levels
+ * (RPMH_REGULATOR_LEVEL_TURBO_L3/L4/L5) and authentic qcom,opp-acd-level
+ * droop codes; never invents custom microvolts and keeps &gmu qcom,qmp intact.
+ */
+/dts-v1/;
+/plugin/;
+
+&gpu {
+	compatible = "qcom,adreno-44060000", "qcom,adreno";
+};
+
+&gmu {
+	compatible = "qcom,adreno-gmu-x285.0", "qcom,adreno-gmu";
+};
+
+&gpu_opp_table {
+	/* TURBO_L3 (1550 MHz, opp-level 448, qcom,opp-acd-level 0xa8295ffd) */
+	opp-1550000000 {
+		opp-supported-hw = <0xf>;
+	};
+
+	/* TURBO_L4 (1700 MHz, opp-level 452, qcom,opp-acd-level 0x88295ffd) */
+	opp-1700000000 {
+		opp-supported-hw = <0xf>;
+	};
+
+	/* TURBO_L5 (1850 MHz, opp-level 456, qcom,opp-acd-level 0x88285ffd) */
+	opp-1850000000 {
+		opp-supported-hw = <0xf>;
+	};
+};
