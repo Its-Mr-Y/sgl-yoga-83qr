@@ -1,0 +1,19 @@
+# Safe Dual-Slot A/B + QCOM_WDT boot-guard overlay for installed Yoga 83QR roots.
+# Includes the persistent LUKS-capable Xfce desktop profile and installs
+# sgl-boot-guard (with sgl-boot-confirm.service enabled) into persistent
+# systemd rootfs targets without pulling systemd into initramfs targets.
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-luks-desktop.yml
+
+target:
+  - sgl-yoga-luks-desktop
+
+local_conf_header:
+  yoga_ab_recovery: |
+    # Install sgl-boot-guard into persistent systemd rootfs images only.
+    IMAGE_INSTALL:append:pn-sgl-yoga-disk = " sgl-boot-guard"
+    IMAGE_INSTALL:append:pn-sgl-yoga-desktop = " sgl-boot-guard"
+    IMAGE_INSTALL:append:pn-sgl-yoga-wifi = " sgl-boot-guard"
+    IMAGE_INSTALL:append:pn-sgl-yoga-luks-desktop = " sgl-boot-guard"

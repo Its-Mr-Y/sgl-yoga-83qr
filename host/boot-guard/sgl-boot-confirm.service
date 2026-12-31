@@ -1,0 +1,16 @@
+[Unit]
+Description=Confirm healthy SGL A/B boot slot and refresh/disarm QCOM_WDT
+DefaultDependencies=yes
+ConditionPathExists=!/etc/initrd-release
+After=local-fs.target systemd-remount-fs.service systemd-udevd.service boot-efi.mount efi.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=25
+ExecStart=/usr/local/sbin/sgl-boot-confirm
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

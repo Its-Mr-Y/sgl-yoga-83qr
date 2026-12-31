@@ -1,0 +1,43 @@
+# Space Grade Linux — Dual-Slot A/B + Recovery Boot Configuration Example
+# Target: Yoga 83QR / Mahua 12-core (TAG SGL12, matching efi/probe.c)
+#
+# Install on the EFI System Partition as: \SGL\BOOT.CFG
+# Binary atomic state counter file:     \SGL\ABSTATE.BIN (512 B, single sector)
+#
+# Constraints:
+#   1. Strict uppercase 8.3 FAT32 paths only (scripts/fat32.py & verify-iso).
+#   2. CONFIG_CMDLINE_FORCE=y + efi=noruntime disables efivarfs; all A/B state
+#      and pre-boot try decrements must live on the ESP in \SGL\ABSTATE.BIN.
+#   3. QCOM_WDT (qcom,apss-wdt-glymur @ 32 kHz sleep_clk) caps bite timeout at
+#      32 seconds; wdt_timeout_sec must stay <= 32.
+#   4. Never overwrite Windows Boot Manager (\EFI\Microsoft\Boot\bootmgfw.efi).
+#      Active key=value lines below stay <= 512 bytes total.
+
+# Slot selection and boot policy (A, B, or RECOV; oneshot overrides one boot)
+active_slot=A
+oneshot_slot=NONE
+boot_mode=NORMAL
+menu_timeout_sec=3
+wdt_timeout_sec=30
+
+# Slot A (known-good baseline, priority 1..15, tries 0..7, ok 0|1)
+slot_a_priority=15
+slot_a_tries=0
+slot_a_ok=1
+
+# Slot B (experimental/candidate kernel or DT slot, 0 = disabled)
+slot_b_priority=0
+slot_b_tries=0
+slot_b_ok=0
+
+# Recovery slot (read-only fallback when A and B both exhaust tries)
+recov_priority=1
+recov_ok=1
+
+# Strict uppercase 8.3 ESP directories and state/loader paths
+state_file=\SGL\ABSTATE.BIN
+slot_a_dir=\SGL\A
+slot_b_dir=\SGL\B
+recov_dir=\SGL\RECOV
+sgl_loader=\EFI\SGL83QR\BOOTAA64.EFI
+win_loader=\EFI\Microsoft\Boot\bootmgfw.efi

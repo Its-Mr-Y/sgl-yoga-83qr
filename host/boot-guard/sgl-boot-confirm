@@ -1,0 +1,675 @@
+#!/bin/sh
+# Space Grade Linux — Post-boot A/B slot confirmation & QCOM_WDT guard.
+# Verifies root mount, systemd health, ABSTATE.BIN CRC-32, and slot payload
+# headers/hashes before marking last_boot_slot confirmed and refreshing/managing
+# QCOM_WDT (/dev/watchdog0, max 32s on Glymur 32 kHz sleep_clk).
+set -u
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+TAG="sgl-boot-confirm"
+WDT_MAX_SEC=32
+AB_MAGIC=1095518035   # 0x414C4753 ('S','G','L','A' little-endian)
+AB_VERSION=1
+AB_SECTOR_SIZE=512
+AB_CRC_LEN=508
+
+SLOT_A=0
+SLOT_B=1
+SLOT_RECOV=2
+SLOT_NONE=255
+
+ESP_OPT=${SGL_ESP_MOUNT:-}
+WDT_DEV=${SGL_WDT_DEV:-/dev/watchdog0}
+WDT_MODE=${SGL_WDT_MODE:-auto}
+CHECK_ONLY=0
+ALLOW_DEGRADED_STARTING=1
+MOUNTED_BY_US=0
+MOUNT_POINT=""
+
+log() {
+    printf '%s: %s\n' "$TAG" "$*"
+}
+
+warn() {
+    printf '%s: WARN: %s\n' "$TAG" "$*" >&2
+}
+
+die() {
+    printf '%s: FAIL: %s\n' "$TAG" "$*" >&2
+    exit 1
+}
+
+cleanup() {
+    if [ "$MOUNTED_BY_US" -eq 1 ] && [ -n "$MOUNT_POINT" ]; then
+        sync 2>/dev/null || :
+        umount "$MOUNT_POINT" 2>/dev/null || :
+        rmdir "$MOUNT_POINT" 2>/dev/null || :
+    fi
+}
+trap cleanup EXIT INT TERM
+
+usage() {
+    cat <<'EOF'
+Usage: sgl-boot-confirm [--esp DIR] [--wdt-mode auto|refresh|disarm|none] [--check-only]
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --esp)
+            [ "$#" -ge 2 ] || die "Missing argument for --esp"
+            ESP_OPT=$2
+            shift 2
+            ;;
+        --wdt-mode)
+            [ "$#" -ge 2 ] || die "Missing argument for --wdt-mode"
+            WDT_MODE=$2
+            shift 2
+            ;;
+        --check-only)
+            CHECK_ONLY=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$WDT_MODE" in
+    auto|refresh|disarm|none) ;;
+    *) die "Invalid --wdt-mode: $WDT_MODE" ;;
+esac
+
+slot_name() {
+    case "$1" in
+        0) echo "A" ;;
+        1) echo "B" ;;
+        2) echo "RECOV" ;;
+        255) echo "NONE" ;;
+        *) echo "UNKNOWN($1)" ;;
+    esac
+}
+
+slot_dir_rel() {
+    case "$1" in
+        0) echo "SGL/A" ;;
+        1) echo "SGL/B" ;;
+        2) echo "SGL/RECOV" ;;
+        *) return 1 ;;
+    esac
+}
+
+boot_mode_name() {
+    case "$1" in
+        0) echo "NORMAL" ;;
+        1) echo "RECOVERY" ;;
+        2) echo "MENU" ;;
+        *) echo "NORMAL" ;;
+    esac
+}
+
+is_uint() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# Verify pinned ESP partition geometry before mounting a live block device.
+find_pinned_esp_dev() {
+    sys_blk=${SGL_SYS_BLOCK:-/sys/block}
+    fallback_dev=""
+    for blk in "$sys_blk"/*; do
+        [ -d "$blk" ] || continue
+        case "$(readlink -f "$blk" 2>/dev/null || echo "$blk")" in
+            */usb[0-9]*/*) continue ;;
+        esac
+        for part in "$blk"/*; do
+            [ -d "$part" ] || continue
+            [ -f "$part/partition" ] && [ -f "$part/start" ] && [ -f "$part/size" ] || continue
+            pnum=$(cat "$part/partition" 2>/dev/null) || continue
+            pstart=$(cat "$part/start" 2>/dev/null) || continue
+            psize=$(cat "$part/size" 2>/dev/null) || continue
+            [ "$pnum" = "1" ] && [ "$pstart" = "2048" ] || continue
+            if [ -f "$blk/removable" ] && [ "$(cat "$blk/removable" 2>/dev/null)" != "0" ]; then
+                continue
+            fi
+            case "$psize" in
+                2097152|921600) ;;
+                *) continue ;;
+            esac
+            devname=${part##*/}
+            [ ! -L "/dev/$devname" ] && [ -b "/dev/$devname" ] || continue
+            if command -v blkid >/dev/null 2>&1; then
+                ptype=$(blkid -o value -s PART_ENTRY_TYPE "/dev/$devname" 2>/dev/null | tr 'A-F' 'a-f' || echo "")
+                if [ -n "$ptype" ] && [ "$ptype" != "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" ]; then
+                    continue
+                fi
+            fi
+            if grep -qx 'PARTNAME=SGL83QR-ESP' "$part/uevent" 2>/dev/null; then
+                printf '/dev/%s\n' "$devname"
+                return 0
+            fi
+            if [ -z "$fallback_dev" ]; then
+                fallback_dev="/dev/$devname"
+            fi
+        done
+    done
+    [ -n "$fallback_dev" ] || return 1
+    printf '%s\n' "$fallback_dev"
+    return 0
+}
+
+resolve_esp() {
+    if [ -n "$ESP_OPT" ]; then
+        [ ! -L "$ESP_OPT" ] && [ -d "$ESP_OPT" ] || die "Invalid ESP directory: $ESP_OPT"
+        ESP_DIR=$ESP_OPT
+        return 0
+    fi
+    for cand in /boot/efi /efi; do
+        if [ -d "$cand/SGL" ] && [ -f "$cand/SGL/ABSTATE.BIN" ] && [ ! -L "$cand" ]; then
+            ESP_DIR=$cand
+            return 0
+        fi
+    done
+    esp_dev=$(find_pinned_esp_dev) || die "ESP not mounted and no pinned SGL83QR-ESP partition found"
+    MOUNT_POINT=${SGL_RUN_ESP:-/run/sgl-boot-guard-esp}
+    [ ! -L "$MOUNT_POINT" ] || die "Unsafe symlink at $MOUNT_POINT"
+    mkdir -p "$MOUNT_POINT" || die "Cannot create mount point $MOUNT_POINT"
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        mount -t vfat -o ro,nosuid,nodev,noexec,umask=077 "$esp_dev" "$MOUNT_POINT" ||
+            die "Failed to mount $esp_dev read-only"
+    else
+        mount -t vfat -o rw,nosuid,nodev,noexec,umask=077 "$esp_dev" "$MOUNT_POINT" ||
+            die "Failed to mount $esp_dev read-write"
+    fi
+    MOUNTED_BY_US=1
+    ESP_DIR=$MOUNT_POINT
+}
+
+check_root_mounted() {
+    mounts_file=${SGL_PROC_MOUNTS:-/proc/mounts}
+    [ -r "$mounts_file" ] || die "Cannot read $mounts_file"
+    root_opts=""
+    while IFS=' ' read -r _dev mnt _fstype opts _rest; do
+        if [ "$mnt" = "/" ]; then
+            root_opts=$opts
+        fi
+    done < "$mounts_file"
+    [ -n "$root_opts" ] || die "Root mount '/' not found in $mounts_file"
+    case ",$root_opts," in
+        *,rw,*) ;;
+        *,ro,*) die "Root filesystem is mounted read-only ($root_opts)" ;;
+        *) die "Root filesystem mount options lack rw ($root_opts)" ;;
+    esac
+
+    if [ "${SGL_REQUIRE_INSTALLED_MARKER:-0}" = "1" ]; then
+        marker=${SGL_INSTALLED_MARKER:-/etc/sgl-83qr-installed}
+        [ -f "$marker" ] && [ ! -L "$marker" ] || die "Missing installed marker $marker"
+    fi
+    log "Health check: root mounted rw"
+}
+
+check_systemd_health() {
+    if [ -n "${SGL_SYSTEMD_STATE:-}" ]; then
+        state=$SGL_SYSTEMD_STATE
+        failed_out=${SGL_SYSTEMD_FAILED:-}
+    else
+        sctl=${SGL_SYSTEMCTL:-systemctl}
+        if ! command -v "$sctl" >/dev/null 2>&1; then
+            die "systemctl not found"
+        fi
+        state=$($sctl is-system-running 2>/dev/null || true)
+        failed_out=$($sctl list-units --state=failed --no-legend --plain 2>/dev/null || true)
+    fi
+
+    case "$state" in
+        running)
+            if [ -n "$failed_out" ]; then
+                die "systemd reports failed units despite state=running"
+            fi
+            ;;
+        starting)
+            if [ "$ALLOW_DEGRADED_STARTING" -ne 1 ] || [ -n "$failed_out" ]; then
+                die "systemd is '$state' with failed units: $failed_out"
+            fi
+            ;;
+        "")
+            die "Unable to query systemd state (is-system-running returned empty)"
+            ;;
+        *)
+            die "systemd is not healthy (state=$state${failed_out:+, failed=$failed_out})"
+            ;;
+    esac
+    log "Health check: systemd state=$state (0 failed units)"
+}
+
+# Read bytes from a binary file into b0..b511 and validate IEEE 802.3 CRC-32.
+read_abstate() {
+    state_file=$1
+    [ -f "$state_file" ] && [ ! -L "$state_file" ] || die "Missing or symlink state file: $state_file"
+    raw_bytes=$(od -An -tu1 -v -N "$AB_SECTOR_SIZE" "$state_file" 2>/dev/null) ||
+        die "Failed to read $state_file"
+
+    idx=0
+    crc=4294967295
+    for val in $raw_bytes; do
+        eval "b_$idx=$val"
+        if [ "$idx" -lt "$AB_CRC_LEN" ]; then
+            crc=$(( crc ^ val ))
+            bit=0
+            while [ "$bit" -lt 8 ]; do
+                if [ $(( crc & 1 )) -ne 0 ]; then
+                    crc=$(( (crc >> 1) ^ 3988292384 ))
+                else
+                    crc=$(( crc >> 1 ))
+                fi
+                bit=$(( bit + 1 ))
+            done
+        fi
+        idx=$(( idx + 1 ))
+    done
+    [ "$idx" -eq "$AB_SECTOR_SIZE" ] || die "Expected $AB_SECTOR_SIZE bytes in $state_file, got $idx"
+    crc=$(( (crc ^ 4294967295) & 4294967295 ))
+
+    u16() { echo $(( $1 + ($2 << 8) )); }
+    u32() { echo $(( $1 + ($2 << 8) + ($3 << 16) + ($4 << 24) )); }
+
+    magic=$(u32 "$b_0" "$b_1" "$b_2" "$b_3")
+    version=$(u16 "$b_4" "$b_5")
+    struct_size=$(u16 "$b_6" "$b_7")
+    seq=$(u32 "$b_8" "$b_9" "$b_10" "$b_11")
+    active_slot=$b_12
+    last_boot_slot=$b_13
+    oneshot_slot=$b_14
+    boot_mode=$b_15
+
+    wdt_timeout_sec=$(u16 "$b_64" "$b_65")
+    menu_timeout_sec=$(u16 "$b_66" "$b_67")
+    flags=$(u32 "$b_68" "$b_69" "$b_70" "$b_71")
+    rollback_count=$(u32 "$b_72" "$b_73" "$b_74" "$b_75")
+    stored_crc=$(u32 "$b_508" "$b_509" "$b_510" "$b_511")
+
+    [ "$magic" -eq "$AB_MAGIC" ] || die "Bad ABSTATE.BIN magic: $magic"
+    [ "$version" -eq "$AB_VERSION" ] || die "Unsupported ABSTATE.BIN version: $version"
+    [ "$struct_size" -eq "$AB_SECTOR_SIZE" ] || die "Bad struct_size: $struct_size"
+    [ "$crc" -eq "$stored_crc" ] || die "ABSTATE.BIN CRC-32 mismatch (calc=$crc stored=$stored_crc)"
+    [ "$active_slot" -le 2 ] || die "Invalid active_slot: $active_slot"
+    if [ "$last_boot_slot" -gt 2 ] && [ "$last_boot_slot" -ne "$SLOT_NONE" ]; then
+        die "Invalid last_boot_slot: $last_boot_slot"
+    fi
+    if [ "$oneshot_slot" -gt 2 ] && [ "$oneshot_slot" -ne "$SLOT_NONE" ]; then
+        die "Invalid oneshot_slot: $oneshot_slot"
+    fi
+    [ "$boot_mode" -le 2 ] || die "Invalid boot_mode: $boot_mode"
+    [ "$wdt_timeout_sec" -ge 1 ] && [ "$wdt_timeout_sec" -le "$WDT_MAX_SEC" ] ||
+        die "wdt_timeout_sec out of range (1..$WDT_MAX_SEC): $wdt_timeout_sec"
+
+    for s in 0 1 2; do
+        off=$(( 16 + s * 16 ))
+        eval "prio=\$b_$off"
+        eval "tries=\$b_$((off + 1))"
+        eval "ok=\$b_$((off + 2))"
+        eval "attempts=\$b_$((off + 3))"
+        eval "e0=\$b_$((off + 4))"
+        eval "e1=\$b_$((off + 5))"
+        eval "e2=\$b_$((off + 6))"
+        eval "e3=\$b_$((off + 7))"
+        lerr=$(u32 "$e0" "$e1" "$e2" "$e3")
+        [ "$prio" -le 15 ] || die "Slot $s priority out of range: $prio"
+        [ "$tries" -le 7 ] || die "Slot $s tries_remaining out of range: $tries"
+        [ "$ok" -le 1 ] || die "Slot $s successful out of range: $ok"
+        eval "slot_${s}_prio=$prio"
+        eval "slot_${s}_tries=$tries"
+        eval "slot_${s}_ok=$ok"
+        eval "slot_${s}_attempts=$attempts"
+        eval "slot_${s}_err=$lerr"
+
+        hp=""
+        k=0
+        while [ "$k" -lt 8 ]; do
+            eval "hb=\$b_$((off + 8 + k))"
+            hp="$hp$(printf '%02x' "$hb")"
+            k=$(( k + 1 ))
+        done
+        eval "slot_${s}_hash_prefix=$hp"
+    done
+}
+
+set_u8() {
+    eval "b_$1=$(( $2 & 255 ))"
+}
+
+set_u16() {
+    eval "b_$1=$(( $2 & 255 ))"
+    eval "b_$(($1 + 1))=$(( ($2 >> 8) & 255 ))"
+}
+
+set_u32() {
+    eval "b_$1=$(( $2 & 255 ))"
+    eval "b_$(($1 + 1))=$(( ($2 >> 8) & 255 ))"
+    eval "b_$(($1 + 2))=$(( ($2 >> 16) & 255 ))"
+    eval "b_$(($1 + 3))=$(( ($2 >> 24) & 255 ))"
+}
+
+write_abstate() {
+    state_file=$1
+    state_dir=${state_file%/*}
+    tmp_file="$state_dir/ABSTATE.TMP"
+    bak_file="$state_dir/ABSTATE.BAK"
+
+    # Recompute CRC-32 over b_0..b_507 and format octal bytes for atomic write.
+    crc=4294967295
+    i=0
+    while [ "$i" -lt "$AB_CRC_LEN" ]; do
+        eval "val=\$b_$i"
+        crc=$(( crc ^ val ))
+        bit=0
+        while [ "$bit" -lt 8 ]; do
+            if [ $(( crc & 1 )) -ne 0 ]; then
+                crc=$(( (crc >> 1) ^ 3988292384 ))
+            else
+                crc=$(( crc >> 1 ))
+            fi
+            bit=$(( bit + 1 ))
+        done
+        i=$(( i + 1 ))
+    done
+    crc=$(( (crc ^ 4294967295) & 4294967295 ))
+    set_u32 "$AB_CRC_LEN" "$crc"
+
+    [ ! -L "$tmp_file" ] || die "Unsafe symlink $tmp_file"
+    [ ! -L "$bak_file" ] || die "Unsafe symlink $bak_file"
+    cp -f "$state_file" "$bak_file" || die "Failed to back up $state_file to $bak_file"
+
+    i=0
+    : > "$tmp_file" || die "Cannot write $tmp_file"
+    while [ "$i" -lt "$AB_SECTOR_SIZE" ]; do
+        oct=""
+        j=0
+        while [ "$j" -lt 32 ] && [ "$i" -lt "$AB_SECTOR_SIZE" ]; do
+            eval "val=\$b_$i"
+            oct="$oct\\$(printf '%03o' "$val")"
+            i=$(( i + 1 ))
+            j=$(( j + 1 ))
+        done
+        printf '%b' "$oct" >> "$tmp_file" || die "Write failed on $tmp_file"
+    done
+    sync
+    mv -f "$tmp_file" "$state_file" || die "Atomic rename failed for $state_file"
+    sync
+}
+
+write_boot_cfg() {
+    cfg_file=$1
+    cfg_dir=${cfg_file%/*}
+    tmp_cfg="$cfg_dir/BOOT.TMP"
+    [ ! -L "$tmp_cfg" ] || die "Unsafe symlink $tmp_cfg"
+    [ ! -L "$cfg_file" ] || die "Unsafe symlink $cfg_file"
+
+    cat > "$tmp_cfg" <<EOF || die "Failed to write $tmp_cfg"
+active_slot=$(slot_name "$active_slot")
+oneshot_slot=$(slot_name "$oneshot_slot")
+boot_mode=$(boot_mode_name "$boot_mode")
+menu_timeout_sec=$menu_timeout_sec
+wdt_timeout_sec=$wdt_timeout_sec
+slot_a_priority=$slot_0_prio
+slot_a_tries=$slot_0_tries
+slot_a_ok=$slot_0_ok
+slot_b_priority=$slot_1_prio
+slot_b_tries=$slot_1_tries
+slot_b_ok=$slot_1_ok
+recov_priority=$slot_2_prio
+recov_ok=$slot_2_ok
+state_file=\SGL\ABSTATE.BIN
+slot_a_dir=\SGL\A
+slot_b_dir=\SGL\B
+recov_dir=\SGL\RECOV
+sgl_loader=\EFI\SGL83QR\BOOTAA64.EFI
+win_loader=\EFI\Microsoft\Boot\bootmgfw.efi
+EOF
+    cfg_bytes=$(wc -c < "$tmp_cfg" | tr -d ' ')
+    [ "$cfg_bytes" -le "$AB_SECTOR_SIZE" ] || die "BOOT.CFG exceeds 512 bytes ($cfg_bytes)"
+    sync
+    mv -f "$tmp_cfg" "$cfg_file" || die "Atomic rename failed for $cfg_file"
+    sync
+}
+
+check_magic_hex() {
+    file=$1
+    count=$2
+    want=$3
+    [ -f "$file" ] && [ ! -L "$file" ] || die "Missing or symlink payload: $file"
+    got=$(od -An -tx1 -v -N "$count" "$file" 2>/dev/null | tr -d ' \n')
+    [ "$got" = "$want" ] || die "Bad header magic in $file (got=$got expected=$want)"
+}
+
+verify_slot_payloads() {
+    slot=$1
+    rel=$(slot_dir_rel "$slot") || die "Invalid slot for payload check: $slot"
+    sdir="$ESP_DIR/$rel"
+    [ -d "$sdir" ] && [ ! -L "$sdir" ] || die "Missing slot directory: $sdir"
+
+    check_magic_hex "$sdir/SGL.EFI" 2 "4d5a"
+    check_magic_hex "$sdir/YOGA.DTB" 4 "d00dfeed"
+    check_magic_hex "$sdir/INITRD.GZ" 3 "1f8b08"
+
+    kern_sha=$(sha256sum "$sdir/SGL.EFI" 2>/dev/null | awk '{print $1}')
+    [ "${#kern_sha}" -eq 64 ] || die "Failed to hash $sdir/SGL.EFI"
+
+    eval "expected_prefix=\$slot_${slot}_hash_prefix"
+    if [ "$expected_prefix" != "0000000000000000" ]; then
+        actual_prefix=$(printf '%s' "$kern_sha" | cut -c1-16)
+        if [ "$actual_prefix" != "$expected_prefix" ]; then
+            die "Slot $(slot_name "$slot") SGL.EFI hash prefix mismatch (got=$actual_prefix expected=$expected_prefix)"
+        fi
+    fi
+
+    if [ -f "$sdir/SHA256.TXT" ]; then
+        [ ! -L "$sdir/SHA256.TXT" ] || die "Unsafe symlink $sdir/SHA256.TXT"
+        verified_cnt=0
+        seen_names=""
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                *"$(printf '\r')"*) die "CRLF forbidden in $sdir/SHA256.TXT" ;;
+            esac
+            [ -n "$line" ] || continue
+            digest=$(printf '%s\n' "$line" | awk '{print $1}')
+            fname=$(printf '%s\n' "$line" | awk '{print $2}')
+            case "$fname" in
+                SGL.EFI|YOGA.DTB|INITRD.GZ) ;;
+                *) die "Unexpected filename '$fname' in $sdir/SHA256.TXT" ;;
+            esac
+            case " $seen_names " in
+                *" $fname "*) die "Duplicate filename '$fname' in $sdir/SHA256.TXT" ;;
+            esac
+            seen_names="$seen_names $fname"
+            case "$digest" in
+                [0-9a-f][0-9a-f]*)
+                    [ "${#digest}" -eq 64 ] || die "Bad SHA-256 length in $sdir/SHA256.TXT"
+                    ;;
+                *) die "Bad SHA-256 digest in $sdir/SHA256.TXT" ;;
+            esac
+            actual=$(sha256sum "$sdir/$fname" 2>/dev/null | awk '{print $1}')
+            [ "$actual" = "$digest" ] || die "SHA-256 mismatch for $sdir/$fname"
+            verified_cnt=$(( verified_cnt + 1 ))
+        done < "$sdir/SHA256.TXT"
+        [ "$verified_cnt" -eq 3 ] || die "Incomplete $sdir/SHA256.TXT (verified $verified_cnt/3 entries)"
+        log "Health check: verified $verified_cnt staged payload hashes in $sdir/SHA256.TXT"
+    fi
+
+    sys_fdt=${SGL_SYS_FDT:-/sys/firmware/fdt}
+    if [ -r "$sys_fdt" ] && [ ! -L "$sys_fdt" ]; then
+        check_magic_hex "$sys_fdt" 4 "d00dfeed"
+    fi
+
+    log "Health check: Slot $(slot_name "$slot") kernel/DTB/initrd verified"
+}
+
+systemd_owns_wdt() {
+    if [ -n "${SGL_RUNTIME_WDT_USEC:-}" ]; then
+        rt_usec=$SGL_RUNTIME_WDT_USEC
+    elif command -v "${SGL_SYSTEMCTL:-systemctl}" >/dev/null 2>&1; then
+        rt_usec=$(${SGL_SYSTEMCTL:-systemctl} show -p RuntimeWatchdogUSec --value 2>/dev/null || echo "")
+    else
+        rt_usec=""
+    fi
+    case "$rt_usec" in
+        ""|"0"|"0s"|"infinity") return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+manage_wdt() {
+    phase=$1
+    [ "$WDT_MODE" != "none" ] || return 0
+    wdev=$WDT_DEV
+    if [ ! -e "$wdev" ] && [ "$wdev" = "/dev/watchdog0" ] && [ -e "/dev/watchdog" ]; then
+        wdev="/dev/watchdog"
+    fi
+    if [ ! -e "$wdev" ]; then
+        if [ "${SGL_REQUIRE_WDT:-0}" = "1" ]; then
+            die "Required QCOM_WDT device $WDT_DEV is absent"
+        fi
+        warn "QCOM_WDT device $WDT_DEV absent; skipping watchdog $phase"
+        return 0
+    fi
+    [ ! -L "$wdev" ] || die "Refusing symlink watchdog device $wdev"
+
+    sys_wdt_id=${SGL_SYS_WDT_ID:-/sys/class/watchdog/watchdog0/identity}
+    wdt_id="QCOM_WDT"
+    if [ -r "$sys_wdt_id" ]; then
+        wdt_id=$(cat "$sys_wdt_id" 2>/dev/null || echo "QCOM_WDT")
+    fi
+
+    if [ "$phase" = "ping" ]; then
+        if ( printf '1' >> "$wdev" ) 2>/dev/null; then
+            log "Refreshed $wdt_id ($wdev)"
+        else
+            if systemd_owns_wdt; then
+                log "$wdt_id ($wdev) busy (managed by systemd RuntimeWatchdogSec)"
+            else
+                warn "Unable to write refresh byte to $wdev"
+            fi
+        fi
+        return 0
+    fi
+
+    # phase == finish (after slot confirmation)
+    do_disarm=0
+    case "$WDT_MODE" in
+        disarm) do_disarm=1 ;;
+        refresh) do_disarm=0 ;;
+        auto)
+            if ! systemd_owns_wdt; then
+                do_disarm=1
+            fi
+            ;;
+    esac
+
+    if [ "$do_disarm" -eq 1 ]; then
+        if ( printf 'V' >> "$wdev" ) 2>/dev/null; then
+            log "Disarmed $wdt_id ($wdev) via magic close 'V'"
+        elif systemd_owns_wdt; then
+            log "$wdt_id ($wdev) busy (managed by systemd)"
+        else
+            warn "Unable to send magic close 'V' to $wdev"
+        fi
+    else
+        manage_wdt ping
+    fi
+}
+
+main() {
+    check_root_mounted
+    check_systemd_health
+    resolve_esp
+
+    [ ! -L "$ESP_DIR/SGL" ] || die "Unsafe symlink $ESP_DIR/SGL"
+    state_file="$ESP_DIR/SGL/ABSTATE.BIN"
+    cfg_file="$ESP_DIR/SGL/BOOT.CFG"
+    read_abstate "$state_file"
+
+    if [ "$last_boot_slot" -eq "$SLOT_NONE" ]; then
+        die "ABSTATE.BIN last_boot_slot is NONE (expected A, B, or RECOV)"
+    fi
+
+    verify_slot_payloads "$last_boot_slot"
+
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        log "Dry-run check passed for Slot $(slot_name "$last_boot_slot") (seq=$seq)"
+        exit 0
+    fi
+
+    manage_wdt ping
+
+    if [ "$last_boot_slot" -eq "$SLOT_RECOV" ]; then
+        log "Recovery slot booted cleanly; leaving active_slot=$(slot_name "$active_slot") unchanged"
+        manage_wdt finish
+        exit 0
+    fi
+
+    eval "cur_prio=\$slot_${last_boot_slot}_prio"
+    eval "cur_ok=\$slot_${last_boot_slot}_ok"
+    eval "cur_tries=\$slot_${last_boot_slot}_tries"
+    eval "cur_err=\$slot_${last_boot_slot}_err"
+    other=$(( 1 - last_boot_slot ))
+    eval "other_prio=\$slot_${other}_prio"
+
+    if [ "$cur_ok" -eq 1 ] && [ "$cur_tries" -eq 0 ] &&
+       [ "$cur_err" -eq 0 ] && [ "$active_slot" -eq "$last_boot_slot" ] &&
+       [ "$boot_mode" -eq 0 ] && [ "$oneshot_slot" -eq "$SLOT_NONE" ] &&
+       [ "$cur_prio" -gt 0 ] && [ "$cur_prio" -gt "$other_prio" ]; then
+        log "Slot $(slot_name "$last_boot_slot") already confirmed (seq=$seq)"
+        manage_wdt finish
+        exit 0
+    fi
+
+    # Replicate sgl_ab_confirm_boot() from efi/ab-boot.h.
+    off=$(( 16 + last_boot_slot * 16 ))
+    if [ "$cur_prio" -eq 0 ]; then
+        cur_prio=15
+        set_u8 "$off" "$cur_prio"
+    fi
+    if [ "$other_prio" -ge "$cur_prio" ]; then
+        if [ "$cur_prio" -le 1 ]; then
+            cur_prio=15
+            set_u8 "$off" "$cur_prio"
+        fi
+        new_other_prio=$(( cur_prio > 10 ? 10 : cur_prio - 1 ))
+        set_u8 $(( 16 + other * 16 )) "$new_other_prio"
+        eval "slot_${other}_prio=$new_other_prio"
+    fi
+    set_u8 $(( off + 1 )) 0     # tries_remaining = 0
+    set_u8 $(( off + 2 )) 1     # successful = 1
+    set_u32 $(( off + 4 )) 0    # last_error = 0
+    active_slot=$last_boot_slot
+    oneshot_slot=$SLOT_NONE
+    boot_mode=0
+    set_u8 12 "$active_slot"
+    set_u8 14 "$SLOT_NONE"
+    set_u8 15 0
+    seq=$(( seq + 1 ))
+    set_u32 8 "$seq"
+
+    eval "slot_${last_boot_slot}_prio=$cur_prio"
+    eval "slot_${last_boot_slot}_tries=0"
+    eval "slot_${last_boot_slot}_ok=1"
+    eval "slot_${last_boot_slot}_err=0"
+
+    write_abstate "$state_file"
+    write_boot_cfg "$cfg_file"
+
+    log "Confirmed Slot $(slot_name "$last_boot_slot") (seq=$seq, active=$(slot_name "$active_slot"))"
+    manage_wdt finish
+}
+
+main
