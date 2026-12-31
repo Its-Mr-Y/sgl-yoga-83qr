@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Space Grade Linux (SGL) — Space ROS / cFS / F Prime Real-Time Overlay
+ * Target board: Lenovo Yoga Slim 7x Gen 11 (83QR, Qualcomm X2E-80-100 Mahua)
+ * Base DTB:     mahua-lenovo-yoga-slim7x.dtb
+ *
+ * Mahua 12-core (2x6) deterministic partitioning reference:
+ *   Cluster 0 (housekeeping): cpu0..cpu5  (cpu@0..cpu@500,       oryon-2-2, 1024 DMIPS/MHz, &l2_0, <&scmi_perf 0>)
+ *   Cluster 1 (real-time):    cpu6..cpu11 (cpu@10000..cpu@10500, oryon-2-1, 1372 DMIPS/MHz, &l2_1, <&scmi_perf 1>)
+ *
+ * Recommended Space ROS RT kernel command-line parameters (supplied by bootloader):
+ *   isolcpus=nohz,domain,managed_irq,6-11 nohz_full=6-11 rcu_nocbs=6-11 irqaffinity=0-5 preempt=full threadirqs
+ *
+ * Safety invariants preserved untouched from base DTB:
+ *   - TLMM GPIO 65 EC reset reservation (<65 1>) in &tlmm
+ *   - Thermal critical trips (<= 115000 mC) on tsens0..tsens5
+ *   - Regulator voltage bounds and Mahua 2x6 CPU map
+ */
+
+/dts-v1/;
+/plugin/;
+
+/*
+ * Disable deep cluster power-collapse (2000+2000 us latency) and system-domain
+ * sleep (2800+4400 us latency) to bound worst-case RT wakeup jitter, while
+ * keeping per-CPU retention (&cpu_c4, 180+320 us) available for thermal headroom.
+ */
+&cluster_cl5 {
+	status = "disabled";
+};
+
+&domain_ss3 {
+	status = "disabled";
+};
+
+/*
+ * Disable unused WWAN PCIe controller & PHY to eliminate unnecessary PCIe
+ * link training, MHI/MSI interrupts, and power-domain transitions during flight loops.
+ */
+&pcie6 {
+	status = "disabled";
+};
+
+&pcie6_phy {
+	status = "disabled";
+};
+
+/*
+ * Ensure APSS KPSS hardware watchdog is enabled for flight-software fault recovery.
+ * (No phandle label exists on watchdog@17600000 in upstream glymur.dtsi; target by path.)
+ */
+&{/soc@0/watchdog@17600000} {
+	status = "okay";
+	timeout-sec = <30>;
+};
+
+/*
+ * Non-intrusive mission-workstation metadata in /chosen (preserves stdout-path
+ * and avoids overriding bootloader-managed bootargs).
+ */
+&{/chosen} {
+	sgl,mission-profile = "spaceros-rt";
+	sgl,housekeeping-cpus = "0-5";
+	sgl,realtime-cpus = "6-11";
+};

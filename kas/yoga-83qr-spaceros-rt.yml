@@ -1,0 +1,29 @@
+# Space ROS / cFS / F Prime deterministic real-time workstation profile for the
+# Lenovo Yoga 83QR (Qualcomm X2E-80-100 Mahua, 12-core asymmetric 2x6 topology).
+# Partitions Cluster 0 (cpu0..cpu5, Oryon-2-2, &l2_0, <&scmi_perf 0>) for Linux
+# housekeeping and IRQs, and Cluster 1 (cpu6..cpu11, Oryon-2-1, &l2_1,
+# <&scmi_perf 1>) for isolated real-time flight-software loops. Pair with the
+# external RT kernel (kernel/spaceros-rt.txt and
+# meta-sgl-lenovo-glymur/recipes-kernel/linux/files/yoga-83qr-spaceros-rt.cfg)
+# and device-tree overlay (hardware/overlays/yoga-83qr-spaceros-rt.dtso).
+header:
+  version: 14
+  includes:
+    - kas/yoga-83qr-hw-full.yml
+
+target:
+  - sgl-yoga-spaceros-rt
+
+local_conf_header:
+  yoga_spaceros_rt: |
+    IMAGE_FSTYPES:pn-sgl-yoga-spaceros-rt = "ext4 tar.gz"
+    SGL_WORKSTATION_PROFILE = "spaceros-rt"
+    # Mahua 12-core asymmetric cluster partitioning (Cluster 2 is absent in mahua.dtsi).
+    SGL_HOUSEKEEPING_CPUS = "0-5"
+    SGL_REALTIME_CPUS = "6-11"
+    # Reference RT kernel command line matching kernel/spaceros-rt.txt and
+    # hardware/overlays/yoga-83qr-spaceros-rt.dtso.
+    SGL_RT_CMDLINE = "isolcpus=nohz,domain,managed_irq,6-11 nohz_full=6-11 rcu_nocbs=6-11 irqaffinity=0-5 preempt=full threadirqs"
+    SGL_RT_DT_OVERLAY = "hardware/overlays/yoga-83qr-spaceros-rt.dtso"
+    # Retain PAM limits support for real-time priority (rtprio) and locked memory (memlock).
+    DISTRO_FEATURES:append = " pam"
