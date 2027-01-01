@@ -16,7 +16,7 @@ def check(ok, why):
         raise ValueError(why)
 
 
-def adapt(text, host_only_usb=False):
+def adapt(text, host_only_usb=False, disable_undriven_av1ecc=False):
     removals = "".join(f"/delete-node/ &{label};\n" for label in OMIT)
     edits = [
         ('#include "glymur.dtsi"', '#include "mahua.dtsi"'),
@@ -37,6 +37,10 @@ def adapt(text, host_only_usb=False):
             "&usb_1 { /delete-property/ usb-role-switch; dr_mode = \"host\"; };\n"
             "&usb_2 { /delete-property/ usb-role-switch; dr_mode = \"host\"; };\n"
         )
+    if disable_undriven_av1ecc:
+        # Upstream v7.4 has no glymur av1ecc clock driver; disabling the un-driven
+        # 15220000.clock-controller node clears gcc-glymur and qcom-rpmhpd sync_state() stalls.
+        text += "\n&av1ecc { status = \"disabled\"; };\n"
     return text
 
 

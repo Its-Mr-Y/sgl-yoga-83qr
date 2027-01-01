@@ -139,6 +139,12 @@ detect_power_source() {
             _found_online=1
             _on=$(read_line "$_ps/online" 2>/dev/null || true)
             if [ "$_on" = "1" ]; then
+                _pst=$(read_line "$_ps/status" 2>/dev/null || true)
+                case "$_pst" in
+                    "Not charging"|Discharging)
+                        continue
+                        ;;
+                esac
                 printf 'ac'
                 return 0
             fi
@@ -315,6 +321,11 @@ apply_usb() {
         fi
         write_knob "$_usb/power/control" "$_ctrl" >/dev/null || true
     done
+
+    for _xhci in "$SYS_ROOT"/devices/platform/soc@0/*usb*/xhci-hcd.*/power/control; do
+        [ -e "$_xhci" ] || continue
+        write_knob "$_xhci" "$_ctrl" >/dev/null || true
+    done
 }
 
 apply_oled_cap() {
@@ -347,7 +358,12 @@ apply_vm_wq() {
     _wq_pe=$3
     write_knob "$PROC_ROOT/sys/vm/dirty_writeback_centisecs" "$_dirty_cs" >/dev/null || true
     write_knob "$PROC_ROOT/sys/vm/laptop_mode" "$_laptop" >/dev/null || true
-    write_knob "$SYS_ROOT/module/workqueue/parameters/power_efficient" "$_wq_pe" >/dev/null || true
+    _wq_path="$SYS_ROOT/module/workqueue/parameters/power_efficient"
+    if [ -w "$_wq_path" ]; then
+        write_knob "$_wq_path" "$_wq_pe" >/dev/null || true
+    elif [ -e "$_wq_path" ]; then
+        SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+    fi
 }
 
 write_state_file() {
@@ -382,7 +398,7 @@ apply_profile() {
             apply_cpufreq "powersave schedutil" 70
             apply_pcie_aspm "powersupersave powersave" "auto"
             apply_nvme "25000" "auto"
-            apply_wifi "on"
+            apply_wifi "${SGL_POWER_WIFI_PS:-off}"
             apply_usb "auto" "$SGL_POWER_USB_DELAY_ULTRA" 1
             apply_oled_cap "$SGL_POWER_OLED_CAP_ULTRA"
             apply_vm_wq "6000" "5" "Y"
@@ -391,7 +407,7 @@ apply_profile() {
             apply_cpufreq "schedutil ondemand conservative" 100
             apply_pcie_aspm "powersave powersupersave default" "auto"
             apply_nvme "5500" "auto"
-            apply_wifi "on"
+            apply_wifi "${SGL_POWER_WIFI_PS:-off}"
             apply_usb "auto" "$SGL_POWER_USB_DELAY_BALANCED" 1
             apply_oled_cap "$SGL_POWER_OLED_CAP_BALANCED"
             apply_vm_wq "1500" "2" "Y"
@@ -433,7 +449,7 @@ run_auto() {
 }
 
 fmt_scaled() {
-    awk -v v="$1" -v s="$2" -v p="$3" 'BEGIN { printf "%.*f", p, v / s }'
+    awk -v v="$1" -v s="$2" -v p="$3" 'BEGIN { printf "%." p "f", v / s }'
 }
 
 uptime_secs() {

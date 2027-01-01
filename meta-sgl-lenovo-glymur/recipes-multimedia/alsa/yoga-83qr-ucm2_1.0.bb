@@ -26,11 +26,14 @@ do_install() {
     install -d ${D}${UCM2_CONFD_DIR}
     ln -sfn ../../Qualcomm/glymur/Lenovo-Yoga-Slim7x-Gen11/Lenovo-Yoga-Slim7x-Gen11.conf \
         ${D}${UCM2_CONFD_DIR}/GLYMUR-LENOVO-Yoga-Slim7x.conf
+    ln -sfn ../../Qualcomm/glymur/Lenovo-Yoga-Slim7x-Gen11/Lenovo-Yoga-Slim7x-Gen11.conf \
+        ${D}${UCM2_CONFD_DIR}/LENOVO-83QR-YogaSlim714Q8Y11-LNVNB161216.conf
 }
 
 FILES:${PN} = " \
     ${UCM2_CARD_DIR}/Lenovo-Yoga-Slim7x-Gen11.conf \
     ${UCM2_CARD_DIR}/HiFi.conf \
     ${UCM2_CONFD_DIR}/GLYMUR-LENOVO-Yoga-Slim7x.conf \
+    ${UCM2_CONFD_DIR}/LENOVO-83QR-YogaSlim714Q8Y11-LNVNB161216.conf \
 "
 RDEPENDS:${PN} = "alsa-ucm-conf"

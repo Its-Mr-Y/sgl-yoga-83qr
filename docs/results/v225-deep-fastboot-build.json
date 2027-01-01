@@ -1,0 +1,59 @@
+{
+  "release": "SGL-83QR-v2.2.5-deep-fastboot",
+  "date": "2027-01-01",
+  "hardware": "Lenovo Yoga Slim 7x Gen 11 (83QR, Qualcomm Snapdragon X2 Elite X2E-80-100 Mahua, 12-core, 32 GiB LPDDR5X)",
+  "linux_source": {
+    "version": "7.4.0",
+    "modules_disabled": true,
+    "ignore_unused_flags_dropped": [
+      "clk_ignore_unused",
+      "pd_ignore_unused",
+      "regulator_ignore_unused"
+    ],
+    "cmdline": "dtb=/YOGA.DTB initrd=/INITRD.GZ acpi=off rdinit=/init console=tty0 quiet loglevel=3 vt.default_utf8=1 panic=0 zram.num_devices=0 pcie_aspm.policy=powersupersave nvme_core.default_ps_max_latency_us=5500 workqueue.power_efficient=1 efi=noruntime printk.time=1 systemd.unit=graphical.target systemd.show_status=auto systemd.log_color=0"
+  },
+  "artifacts": {
+    "SGL-v2.2.4-deep-usb.EFI": {
+      "bytes": 41859584,
+      "sha256": "4d7109f87c48ba5cf66e20a4c6a73d048c0f1e6d41068982888b66144a2ea3c0",
+      "role": "USB trial kernel (loglevel=4) that proved dropping *_ignore_unused safe past 30s regulator cleanup"
+    },
+    "SGL-v2.2.5-deep-fastboot.EFI": {
+      "bytes": 41859584,
+      "sha256": "c1606f3e941dced06f7f41659f1b5479c5d42a7815b007ec59869b8cf5b3a9b2",
+      "role": "Quiet fastboot promotion build (quiet loglevel=3 + workqueue.power_efficient=1)"
+    },
+    "YOGA.DTB": {
+      "bytes": 199123,
+      "sha256": "802c6b2fa9ba9ad5dfc965f0d456a577e4a59c1f14f454c209d2a283d3b8bc3e",
+      "reference_dts": "hardware/glymur-lenovo-yoga-slim7x.dts",
+      "reference_dts_sha256": "daa28046e512767577e844691e6fa85e4f63e250ad36e21596f469f751a6b26c"
+    }
+  },
+  "verification": {
+    "hardware_yoga_83qr_usb_trial": {
+      "baseline_with_ignore_unused_watts": 6.02,
+      "deep_usb_unmanaged_watts": 5.37,
+      "deep_usb_ultra_battery_watts": 4.87,
+      "deep_usb_ultra_battery_plus_xhci_pm_watts": 4.67,
+      "delta_watts": -1.35,
+      "delta_percent": -22.4,
+      "estimated_full_70wh_hours": 15.0,
+      "domains_powered_off": [
+        "video_cc_mvs0/0c/1_gdsc",
+        "eva_cc_mvs0/0c_gdsc",
+        "cam_cc_titan_top/bps/ife_0/ife_1/ipe_0_gdsc",
+        "gx_clkctl_gx_gdsc",
+        "gcc_usb4_0/1/2_gdsc",
+        "gcc_ufs_phy_gdsc",
+        "gcc_pcie_3b/6_gdsc",
+        "lmx",
+        "lcx"
+      ],
+      "regulator_init_complete_30s_survived": true,
+      "audio_wsa8845_4dmic_npu_healthy": true,
+      "kernel_s2idle_freeze_safe": false,
+      "kernel_s2idle_note": "echo freeze > /sys/power/state triggered a reset/poweroff on Linux 7.4.0 Glymur; HandleLidSwitch=ignore + Hyprland switch:on:gpio-keys DPMS-off + swaylock used instead."
+    }
+  }
+}

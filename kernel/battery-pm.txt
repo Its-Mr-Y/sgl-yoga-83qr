@@ -30,3 +30,7 @@ PCIEASPM_POWER_SUPERSAVE
 # Must be built-in (=y) because scripts/build-v1 strips =m from defconfig; requires DEBUG_FS at runtime.
 DEBUG_FS
 QCOM_STATS
+
+# Glymur clock controllers verified on Yoga 83QR v2.2 to clear gcc/qcom-rpmhpd sync_state() stalls
+CLK_GLYMUR_CAMCC
+CLK_GLYMUR_EVACC

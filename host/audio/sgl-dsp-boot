@@ -1,0 +1,20 @@
+#!/bin/sh
+# Boot offline Qualcomm ADSP and CDSP remoteprocs once LUKS rootfs
+# (/usr/lib/firmware) is mounted. Built-in qcom_q6v5_pas runs before LUKS
+# unlock and leaves remoteprocs offline when firmware resides on rootfs.
+set -eu
+
+for r in /sys/class/remoteproc/remoteproc*; do
+    [ -d "$r" ] || continue
+    name="$(cat "$r/name" 2>/dev/null || true)"
+    state="$(cat "$r/state" 2>/dev/null || true)"
+    fw="$(cat "$r/firmware" 2>/dev/null || true)"
+    case "$name" in
+        adsp|cdsp)
+            if [ "$state" = "offline" ] && [ -n "$fw" ] && [ -f "/usr/lib/firmware/$fw" ]; then
+                echo "sgl-dsp-boot: starting $name ($fw)"
+                echo start > "$r/state" || echo "sgl-dsp-boot: failed to start $name" >&2
+            fi
+            ;;
+    esac
+done

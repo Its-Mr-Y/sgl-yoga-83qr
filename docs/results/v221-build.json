@@ -1,0 +1,61 @@
+{
+  "release": "SGL-83QR-v2.2.1-fastboot",
+  "date": "2027-01-01",
+  "hardware": "Lenovo Yoga Slim 7x Gen 11 (83QR, Qualcomm Snapdragon X2 Elite X2E-80-100 Mahua, 12-core, 32 GiB LPDDR5X)",
+  "linux_source": {
+    "version": "7.4.0",
+    "modules_disabled": true,
+    "added_builtins": [
+      "CONFIG_CLK_GLYMUR_CAMCC=y",
+      "CONFIG_CLK_GLYMUR_EVACC=y"
+    ],
+    "cmdline": "dtb=/YOGA.DTB initrd=/INITRD.GZ acpi=off rdinit=/init console=tty0 quiet loglevel=3 vt.default_utf8=1 panic=0 zram.num_devices=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused pcie_aspm.policy=powersupersave nvme_core.default_ps_max_latency_us=5500 efi=noruntime printk.time=1 systemd.unit=graphical.target systemd.show_status=auto systemd.log_color=0"
+  },
+  "artifacts": {
+    "SGL-v2.2.1-fastboot.EFI": {
+      "bytes": 41859584,
+      "sha256": "178ebf20772054c578f7e0ab9100c1a99afb986f5af3b707f7d6e2428253a9bc"
+    },
+    "YOGA.DTB": {
+      "bytes": 199123,
+      "sha256": "802c6b2fa9ba9ad5dfc965f0d456a577e4a59c1f14f454c209d2a283d3b8bc3e",
+      "av1ecc_disabled": true,
+      "reference_dts": "hardware/glymur-lenovo-yoga-slim7x.dts",
+      "reference_dts_sha256": "daa28046e512767577e844691e6fa85e4f63e250ad36e21596f469f751a6b26c"
+    },
+    "BOOTAA64-fast.EFI": {
+      "bytes": 57691,
+      "sha256": "9da70b4cbd52748278071153c5018bb1bbf0f4b1f5794a0b54ac69d7b1b7c3ae",
+      "qemu_aavmf_verified": true,
+      "stalls_removed_seconds": 15,
+      "original_backup_path": "/EFI/BOOT/BOOTAA64.ORIG"
+    }
+  },
+  "verification": {
+    "hardware_yoga_83qr": {
+      "promoted_to_internal_esp": true,
+      "internal_esp_device": "/dev/nvme0n1p1",
+      "previous_backup_dir": "PREV/",
+      "kernel_to_init_seconds": 2.1,
+      "userspace_boot_seconds": 0.72,
+      "sync_state_stalls_cleared": [
+        "15220000.clock-controller (av1ecc)",
+        "abf0000.clock-controller (camcc)",
+        "ade0000.clock-controller (evacc)",
+        "18900000.rsc:power-controller (qcom-rpmhpd)"
+      ],
+      "pcie_aspm_l1_active": [
+        "0004:01:00.0 (ath12k Wi-Fi 7)",
+        "0005:01:00.0 (NVMe)"
+      ],
+      "idle_power_watts": 5.42,
+      "estimated_battery_at_97pct": "12h 38m",
+      "gpu_hardware_3d": "Adreno (TM) X2-85 (Mesa 26.3.2 OpenGL 4.6 / Vulkan 1.4.363, local linux-firmware blobs NOT in Git)",
+      "bluetooth_audio": "BlueZ 5.88 + PipeWire 1.6.12 + WirePlumber 0.5.19 (LDAC/aptX/AAC/Opus/LC3)",
+      "desktop": "Hyprland 0.54.3 Wayland (direct-host + seatd + greetd/tuigreet)",
+      "internal_speakers_adsp_firmware_present": false,
+      "cxsd_aosd_residency_count": 0,
+      "cxsd_aosd_note": "Retained *_ignore_unused in v2.2.1-fastboot; deep-idle drop staged separately for USB-only trial."
+    }
+  }
+}
