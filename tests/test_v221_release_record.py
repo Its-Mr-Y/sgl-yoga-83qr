@@ -44,5 +44,24 @@ class V221ReleaseRecordTests(unittest.TestCase):
         self.assertIn("9da70b4cbd52748278071153c5018bb1bbf0f4b1f5794a0b54ac69d7b1b7c3ae", text)
 
 
+
+    def test_v224_audio_record_consistency(self):
+        rec = json.loads((ROOT / "docs/results/v224-audio-build.json").read_text())
+        self.assertEqual(rec["release"], "SGL-83QR-v2.2.4-audio")
+        for sym in (
+            "CONFIG_QRTR_SMD=y",
+            "CONFIG_RESET_GPIO=y",
+            "CONFIG_GPIO_SHARED_PROXY=y",
+        ):
+            self.assertIn(sym, rec["linux_source"]["added_builtins_over_v221"])
+        self.assertEqual(rec["verification"]["hardware_yoga_83qr"]["deferred_devices"], 0)
+        self.assertEqual(len(rec["verification"]["hardware_yoga_83qr"]["soundwire_wsa8845_slaves"]), 4)
+        ref_sha = hashlib.sha256((ROOT / rec["artifacts"]["YOGA.DTB"]["reference_dts"]).read_bytes()).hexdigest()
+        self.assertEqual(ref_sha, rec["artifacts"]["YOGA.DTB"]["reference_dts_sha256"])
+        doc = (ROOT / "docs/results/v224-audio-hardware-boot.md").read_bytes()
+        self.assertNotIn(b"\r\n", doc)
+        self.assertIn(b"f7f731128b51d341cec5ad70914ac101eb1b63542c16d77f9d88967e0d15a802", doc)
+
+
 if __name__ == "__main__":
     unittest.main()

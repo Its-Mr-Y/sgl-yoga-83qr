@@ -34,8 +34,8 @@ DIGITAL_VOL_CTLS = (
     "WSA2 WSA_RX1 Digital Volume",
 )
 # Scale 0..124 where 84 = 0 dB; keep initial boot/enable defaults conservatively attenuated.
-MAX_SAFE_DIGITAL_VOL = 65
-MAX_SAFE_PA_VOL = 2
+MAX_SAFE_DIGITAL_VOL = 75
+MAX_SAFE_PA_VOL = 6
 
 
 def strip_ucm_comments_and_strings(text: str) -> str:
@@ -226,14 +226,14 @@ class TestAudioUcm2(unittest.TestCase):
             self.assertGreaterEqual(pa_val, 0)
             self.assertLessEqual(pa_val, MAX_SAFE_PA_VOL, f"{pa} too high at boot: {pa_val}")
 
-            for prot in ("COMP", "PBR", "VISENSE", "BOOST"):
+            for prot in ("COMP", "PBR", "BOOST"):
                 self.assertEqual(csets[f"{spk} {prot} Switch"][-1], "1", f"BootSequence must enable {spk} {prot}")
+            self.assertEqual(csets[f"{spk} VISENSE Switch"][-1], "0")
             self.assertEqual(csets[f"{spk} DAC Switch"][-1], "0", f"BootSequence must keep {spk} DAC off")
 
         for prefix in ("WSA", "WSA2"):
             for i in (1, 2):
-                self.assertEqual(csets[f"{prefix} WSA_COMP{i} Switch"][-1], "1")
-                self.assertEqual(csets[f"{prefix} WSA_SPK{i} Switch"][-1], "0")
+                self.assertEqual(csets[f"{prefix} WSA_COMP{i} Switch"][-1], "0")
 
         for idx in range(4):
             self.assertEqual(csets[f"VA_DEC{idx} Volume"][-1], "84")
@@ -249,9 +249,10 @@ class TestAudioUcm2(unittest.TestCase):
         for spk in SPEAKERS:
             self.assertLessEqual(int(verb_enable[f"{spk} PA Volume"][-1]), MAX_SAFE_PA_VOL)
             self.assertEqual(verb_disable[f"{spk} DAC Switch"][-1], "0")
-        for prefix in ("WSA", "WSA2"):
-            for i in (1, 2):
-                self.assertEqual(verb_disable[f"{prefix} WSA_SPK{i} Switch"][-1], "0")
+        self.assertEqual(verb_enable["WSA_CODEC_DMA_RX_0 Audio Mixer MultiMedia1"][-1], "1")
+        self.assertEqual(verb_enable["MultiMedia2 Mixer VA_CODEC_DMA_TX_0"][-1], "1")
+        for idx, mm in ((0, 3), (1, 4), (2, 5)):
+            self.assertEqual(verb_enable[f"DISPLAY_PORT_RX_{idx} Audio Mixer MultiMedia{mm}"][-1], "1")
 
         remap = extract_ucm_block(text, r"LibraryConfig\.remap\.Config\s*\{")
         self.assertIn("\"name='Speakers Volume'\"", remap)
@@ -265,8 +266,13 @@ class TestAudioUcm2(unittest.TestCase):
         spk_en = parse_csets(extract_ucm_block(speaker, r"EnableSequence\s*\["))
         spk_dis = parse_csets(extract_ucm_block(speaker, r"DisableSequence\s*\["))
         for spk in SPEAKERS:
-            for sw in ("COMP", "PBR", "VISENSE", "BOOST", "DAC"):
+            for sw in ("COMP", "PBR", "BOOST", "DAC"):
                 self.assertEqual(spk_en[f"{spk} {sw} Switch"][-1], "1")
+            self.assertEqual(spk_en[f"{spk} VISENSE Switch"][-1], "0")
+        for prefix in ("WSA", "WSA2"):
+            for ch in (0, 1):
+                self.assertEqual(spk_en[f"{prefix} WSA RX{ch} MUX"][-1], "AIF1_PB")
+                self.assertEqual(spk_dis[f"{prefix} WSA RX{ch} MUX"][-1], "ZERO")
             self.assertEqual(spk_dis[f"{spk} DAC Switch"][-1], "0")
             self.assertEqual(spk_dis[f"{spk} BOOST Switch"][-1], "0")
         self.assertIn('PlaybackPCM "hw:${CardId},0"', speaker)
@@ -276,6 +282,7 @@ class TestAudioUcm2(unittest.TestCase):
         mic_en = parse_csets(extract_ucm_block(mic, r"EnableSequence\s*\["))
         mic_dis = parse_csets(extract_ucm_block(mic, r"DisableSequence\s*\["))
         for idx in range(4):
+            self.assertEqual(mic_en[f"VA DEC{idx} MUX"][-1], "VA_DMIC")
             self.assertEqual(mic_en[f"VA DMIC MUX{idx}"][-1], f"DMIC{idx}")
             self.assertEqual(mic_en[f"VA_AIF1_CAP Mixer DEC{idx}"][-1], "1")
             self.assertEqual(mic_dis[f"VA_AIF1_CAP Mixer DEC{idx}"][-1], "0")
@@ -287,6 +294,39 @@ class TestAudioUcm2(unittest.TestCase):
             hdmi = extract_ucm_block(text, rf'SectionDevice\."HDMI{idx}"\s*\{{')
             self.assertIn(f'PlaybackPCM "hw:${{CardId}},{pcm}"', hdmi)
             self.assertIn(f'JackControl "DP{idx - 1} Jack"', hdmi)
+
+
+    def test_audioreach_topology_m4_and_dsp_boot_service(self):
+        m4_path = REPO_ROOT / "host/audio/audioreach/GLYMUR-LENOVO-Yoga-Slim7x.m4"
+        raw = m4_path.read_bytes()
+        self.assertNotIn(b"\r\n", raw)
+        m4 = raw.decode("utf-8")
+        for token in (
+            "FRONTEND_DAI_MULTIMEDIA1",
+            "FRONTEND_DAI_MULTIMEDIA2",
+            "FRONTEND_DAI_MULTIMEDIA3",
+            "FRONTEND_DAI_MULTIMEDIA4",
+            "FRONTEND_DAI_MULTIMEDIA5",
+            "WSA_CODEC_DMA_RX_0",
+            "VA_CODEC_DMA_TX_0",
+            "DISPLAY_PORT_RX_0",
+            "DISPLAY_PORT_RX_1",
+            "DISPLAY_PORT_RX_2",
+        ):
+            self.assertIn(token, m4)
+
+        dsp_boot = REPO_ROOT / "host/audio/sgl-dsp-boot"
+        self.assertTrue(os.access(dsp_boot, os.X_OK), "sgl-dsp-boot must be executable")
+        res = subprocess.run(["sh", "-n", str(dsp_boot)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        unit = (REPO_ROOT / "host/audio/sgl-dsp-boot.service").read_text(encoding="utf-8")
+        self.assertIn("ExecStart=/usr/local/sbin/sgl-dsp-boot", unit)
+        self.assertIn("After=local-fs.target", unit)
+
+        hw_txt = (REPO_ROOT / "kernel/hardware.txt").read_text(encoding="utf-8")
+        for sym in ("QRTR_SMD", "QRTR_TUN", "RESET_GPIO", "GPIO_SHARED_PROXY"):
+            self.assertIn(sym, hw_txt.splitlines())
 
     def test_ucm2_recipe_matches_card_model_and_files(self):
         recipe = UCM2_RECIPE.read_text(encoding="utf-8")

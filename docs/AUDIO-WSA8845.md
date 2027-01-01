@@ -1,6 +1,6 @@
 # Internal Audio (WSA8845 Quad Speakers, 4-DMIC, ADSP Overlay & UCM2)
 
-**Static, DT overlay, and unit tests pass offline; not yet tested on physical Yoga 83QR hardware.**
+**Verified live on physical Lenovo Yoga Slim 7x Gen 11 (83QR) on `v2.2.4-audio` (see [v224-audio-hardware-boot.md](results/v224-audio-hardware-boot.md)): 4× WSA8845 quad speakers, 4-DMIC capture, USB-C DP0–2 audio sinks, and Hexagon NPU CDSP (`CDSP_FASTRPC_READY`) all operational.**
 
 This document covers the internal and DisplayPort audio integration for the Lenovo Yoga Slim 7x Gen 11 (`83QR`, Snapdragon X2 Elite `X2E-80-100` Mahua, ALSA sound card model `GLYMUR-LENOVO-Yoga-Slim7x`).
 

@@ -1,0 +1,55 @@
+{
+  "release": "SGL-83QR-v2.2.4-audio",
+  "date": "2027-01-01",
+  "hardware": "Lenovo Yoga Slim 7x Gen 11 (83QR, Qualcomm Snapdragon X2 Elite X2E-80-100 Mahua, 12-core, 32 GiB LPDDR5X)",
+  "linux_source": {
+    "version": "7.4.0",
+    "modules_disabled": true,
+    "added_builtins_over_v221": [
+      "CONFIG_QRTR_SMD=y",
+      "CONFIG_QRTR_TUN=y",
+      "CONFIG_RESET_GPIO=y",
+      "CONFIG_GPIO_SHARED_PROXY=y"
+    ],
+    "cmdline": "dtb=/YOGA.DTB initrd=/INITRD.GZ acpi=off rdinit=/init console=tty0 quiet loglevel=3 vt.default_utf8=1 panic=0 zram.num_devices=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused pcie_aspm.policy=powersupersave nvme_core.default_ps_max_latency_us=5500 efi=noruntime printk.time=1 systemd.unit=graphical.target systemd.show_status=auto systemd.log_color=0"
+  },
+  "artifacts": {
+    "SGL-v2.2.4-audio.EFI": {
+      "bytes": 41859584,
+      "sha256": "f7f731128b51d341cec5ad70914ac101eb1b63542c16d77f9d88967e0d15a802"
+    },
+    "YOGA.DTB": {
+      "bytes": 199123,
+      "sha256": "802c6b2fa9ba9ad5dfc965f0d456a577e4a59c1f14f454c209d2a283d3b8bc3e",
+      "reference_dts": "hardware/glymur-lenovo-yoga-slim7x.dts",
+      "reference_dts_sha256": "daa28046e512767577e844691e6fa85e4f63e250ad36e21596f469f751a6b26c"
+    },
+    "GLYMUR-LENOVO-Yoga-Slim7x-tplg.bin": {
+      "source": "host/audio/audioreach/GLYMUR-LENOVO-Yoga-Slim7x.m4",
+      "bytes": 28624,
+      "sha256": "572a66a9a89135fd14cf292c8c2fa1d2cfe6fc1634542d5046b4011b92be3218"
+    }
+  },
+  "verification": {
+    "hardware_yoga_83qr": {
+      "promoted_to_internal_esp": true,
+      "deferred_devices": 0,
+      "remoteproc1_adsp": "running (local OEM-signed qcadsp8480.mbn + adsp_dtbs.elf, NOT in Git)",
+      "remoteproc2_cdsp_npu": "running (STATUS: CDSP_FASTRPC_READY, /dev/fastrpc-cdsp live)",
+      "lpass_reset_gpios": {
+        "gpio12_left": "out high",
+        "gpio13_right": "out high"
+      },
+      "soundwire_wsa8845_slaves": [
+        "sdw:1:0:0217:0204:00:0 (Attached)",
+        "sdw:1:0:0217:0204:00:1 (Attached)",
+        "sdw:4:0:0217:0204:00:0 (Attached)",
+        "sdw:4:0:0217:0204:00:1 (Attached)"
+      ],
+      "alsa_card": "card 0: GLYMUR-LENOVO-Yoga-Slim7x (5 PCMs: MultiMedia1..5)",
+      "pipewire_active_profile": "HiFi (Built-in Audio Speakers + Internal 4-DMIC Microphones + DP0/DP1/DP2)",
+      "speaker_playback_test": "PASS (PipeWire paplay 48 kHz stereo chime, zero SoundWire/ADSP errors, kernel caps Digital<=81 PA<=6)",
+      "mic_capture_test": "PASS (PipeWire 48 kHz capture from 4-DMIC source: 62400 frames / 1.30s, RMS=990.0)"
+    }
+  }
+}
