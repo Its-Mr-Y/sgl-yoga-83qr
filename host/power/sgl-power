@@ -321,6 +321,11 @@ apply_usb() {
         fi
         write_knob "$_usb/power/control" "$_ctrl" >/dev/null || true
     done
+
+    for _xhci in "$SYS_ROOT"/devices/platform/soc@0/*usb*/xhci-hcd.*/power/control; do
+        [ -e "$_xhci" ] || continue
+        write_knob "$_xhci" "$_ctrl" >/dev/null || true
+    done
 }
 
 apply_oled_cap() {
@@ -353,7 +358,12 @@ apply_vm_wq() {
     _wq_pe=$3
     write_knob "$PROC_ROOT/sys/vm/dirty_writeback_centisecs" "$_dirty_cs" >/dev/null || true
     write_knob "$PROC_ROOT/sys/vm/laptop_mode" "$_laptop" >/dev/null || true
-    write_knob "$SYS_ROOT/module/workqueue/parameters/power_efficient" "$_wq_pe" >/dev/null || true
+    _wq_path="$SYS_ROOT/module/workqueue/parameters/power_efficient"
+    if [ -w "$_wq_path" ]; then
+        write_knob "$_wq_path" "$_wq_pe" >/dev/null || true
+    elif [ -e "$_wq_path" ]; then
+        SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+    fi
 }
 
 write_state_file() {

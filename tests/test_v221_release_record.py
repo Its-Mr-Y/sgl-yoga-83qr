@@ -63,5 +63,25 @@ class V221ReleaseRecordTests(unittest.TestCase):
         self.assertIn(b"f7f731128b51d341cec5ad70914ac101eb1b63542c16d77f9d88967e0d15a802", doc)
 
 
+
+    def test_v225_deep_fastboot_record_and_sgl_power_xhci(self):
+        rec = json.loads((ROOT / "docs/results/v225-deep-fastboot-build.json").read_text())
+        self.assertEqual(rec["release"], "SGL-83QR-v2.2.5-deep-fastboot")
+        cmd = rec["linux_source"]["cmdline"]
+        self.assertIn("workqueue.power_efficient=1", cmd)
+        self.assertIn("quiet", cmd)
+        for dropped in ("clk_ignore_unused", "pd_ignore_unused", "regulator_ignore_unused"):
+            self.assertNotIn(dropped, cmd)
+        trial = rec["verification"]["hardware_yoga_83qr_usb_trial"]
+        self.assertLess(trial["deep_usb_ultra_battery_plus_xhci_pm_watts"], trial["baseline_with_ignore_unused_watts"])
+        self.assertFalse(trial["kernel_s2idle_freeze_safe"])
+        doc = (ROOT / "docs/results/v225-deep-fastboot-hardware-boot.md").read_bytes()
+        self.assertNotIn(b"\r\n", doc)
+        self.assertIn(b"c1606f3e941dced06f7f41659f1b5479c5d42a7815b007ec59869b8cf5b3a9b2", doc)
+        sp = (ROOT / "host/power/sgl-power").read_text(encoding="utf-8")
+        self.assertIn("xhci-hcd.*/power/control", sp)
+        self.assertIn('if [ -w "$_wq_path" ]', sp)
+
+
 if __name__ == "__main__":
     unittest.main()
