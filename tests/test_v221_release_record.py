@@ -1,0 +1,48 @@
+"""Tests for the v2.2.1-fastboot real-silicon release record and av1ecc helper."""
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class V221ReleaseRecordTests(unittest.TestCase):
+    def test_v221_build_json_consistency(self):
+        rec = json.loads((ROOT / "docs/results/v221-build.json").read_text())
+        self.assertEqual(rec["release"], "SGL-83QR-v2.2.1-fastboot")
+        cmd = rec["linux_source"]["cmdline"]
+        for tok in (
+            "quiet",
+            "loglevel=3",
+            "vt.default_utf8=1",
+            "zram.num_devices=0",
+            "pcie_aspm.policy=powersupersave",
+            "nvme_core.default_ps_max_latency_us=5500",
+        ):
+            self.assertIn(tok, cmd)
+        self.assertNotIn("earlycon=efifb", cmd)
+        self.assertNotIn("systemd.log_target=console", cmd)
+        ref_sha = hashlib.sha256((ROOT / rec["artifacts"]["YOGA.DTB"]["reference_dts"]).read_bytes()).hexdigest()
+        self.assertEqual(ref_sha, rec["artifacts"]["YOGA.DTB"]["reference_dts_sha256"])
+
+    def test_mahua_adapt_disable_undriven_av1ecc_option(self):
+        mahua = runpy.run_path(str(ROOT / "scripts/mahua.py"))
+        raw = (ROOT / "hardware/glymur-lenovo-yoga-slim7x.dts").read_text()
+        default_dts = mahua["adapt"](raw)
+        self.assertNotIn("&av1ecc", default_dts)
+        v22_dts = mahua["adapt"](raw, host_only_usb=True, disable_undriven_av1ecc=True)
+        self.assertIn('&av1ecc { status = "disabled"; };', v22_dts)
+
+    def test_v221_hardware_boot_doc_lf_and_hashes(self):
+        raw = (ROOT / "docs/results/v221-hardware-boot.md").read_bytes()
+        self.assertNotIn(b"\r\n", raw)
+        text = raw.decode("utf-8")
+        self.assertIn("178ebf20772054c578f7e0ab9100c1a99afb986f5af3b707f7d6e2428253a9bc", text)
+        self.assertIn("802c6b2fa9ba9ad5dfc965f0d456a577e4a59c1f14f454c209d2a283d3b8bc3e", text)
+        self.assertIn("9da70b4cbd52748278071153c5018bb1bbf0f4b1f5794a0b54ac69d7b1b7c3ae", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

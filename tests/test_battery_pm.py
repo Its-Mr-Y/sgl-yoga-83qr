@@ -445,7 +445,7 @@ class SglPowerTests(unittest.TestCase):
             self.assertEqual((proc_root / "sys/vm/dirty_writeback_centisecs").read_text().strip(), "6000")
             self.assertEqual((proc_root / "sys/vm/laptop_mode").read_text().strip(), "5")
             self.assertEqual((sys_root / "module/workqueue/parameters/power_efficient").read_text().strip(), "Y")
-            self.assertIn("dev wlan0 set power_save on", mock["iw_log"].read_text())
+            self.assertIn("dev wlan0 set power_save off", mock["iw_log"].read_text())
 
             # 2. OLED cap never raises brightness; restore sysfs-style ASPM policy list before transition
             (sys_root / "module/pcie_aspm/parameters/policy").write_text(
@@ -512,7 +512,7 @@ class SglPowerTests(unittest.TestCase):
                 "policy0",
                 "policy6",
                 "NVMe nvme0",
-                "wlan0 power_save=on",
+                "wlan0 power_save=off",
                 "OLED:      edp-backlight 200/1000 (20%)",
             ):
                 self.assertIn(snippet, st.stdout)
@@ -576,6 +576,23 @@ class SglPowerTests(unittest.TestCase):
                 _, stderr = proc.communicate(timeout=5)
             self.assertEqual(proc.returncode, 0, stderr)
             self.assertIn("invalid SGL_POWER_POLL_INTERVAL", stderr)
+
+
+    def test_ucsi_not_charging_online_does_not_report_ac(self):
+        with tempfile.TemporaryDirectory() as td:
+            mock = self._make_mock_root(Path(td), ac_online="1", bat_status="Discharging")
+            # Real-silicon Yoga 83QR quirk: ucsi-source-psy reports online=1 + status=Not charging on battery
+            (mock["sys"] / "class/power_supply/ucsi-source-psy-0/status").write_text("Not charging\n")
+            res = sp.run([str(self.SCRIPT), "status"], env=mock["env"], capture_output=True, text=True, check=True)
+            self.assertIn("power source: battery", res.stdout)
+            self.assertIn("power=6.50 W", res.stdout)
+
+    def test_wifi_power_save_opt_in_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            mock = self._make_mock_root(Path(td), ac_online="0", bat_status="Discharging")
+            env = dict(mock["env"], SGL_POWER_WIFI_PS="on")
+            sp.run([str(self.SCRIPT), "ultra-battery", "--quiet"], env=env, check=True)
+            self.assertIn("dev wlan0 set power_save on", mock["iw_log"].read_text())
 
 
 class BatteryOverlayTests(unittest.TestCase):
